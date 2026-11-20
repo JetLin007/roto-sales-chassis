@@ -1,0 +1,428 @@
+/**
+  ******************************************************************************
+  * @file    app_canopen.c
+  * @brief   CANopen 通信层 (FDCAN + SDO + NMT) 及 Kinco 伺服速度模式控制
+  *
+  * 协议参考: CiA 402 (DSP402) / Kinco 低压伺服驱动器手册
+  *  - 控制字 0x6040, 状态字 0x6041
+  *  - 工作模式 0x6060 (3=速度模式, -3=立即速度模式)
+  *  - 目标速度 0x60FF (单位 rpm), 实际速度 0x606C
+  ******************************************************************************
+  */
+#include "app_canopen.h"
+#include "main.h"
+#include "fdcan.h"
+#include <stdio.h>
+#include <string.h>
+
+extern FDCAN_HandleTypeDef hfdcan1;
+
+/* ======================== 内部状态 ======================== */
+static volatile uint8_t  can_ready = 0;          /* FDCAN 已启动 */
+static volatile uint8_t  sdo_done = 0;           /* SDO 传输完成标志 */
+static volatile uint8_t  sdo_result = 0;         /* SDO 结果: 1=成功 2=超时 */
+static volatile uint32_t sdo_rx_data = 0;        /* SDO 读返回数据 */
+static volatile uint8_t  sdo_rx_len = 0;         /* SDO 读返回字节数 */
+
+/* 最近一次收到的 TPDO/状态数据 (按节点) */
+typedef struct {
+    uint16_t statusword;
+    int32_t  actual_velocity;  /* rpm */
+    uint32_t last_update_ms;
+    uint8_t  tpdo_reconfigured; /* 该节点 TPDO1 是否已重配置 */
+} servo_state_t;
+
+static servo_state_t servo_states[16]; /* node_id 1..15 */
+
+/* ======================== FDCAN 重配置 ======================== */
+/* FDCAN 内核时钟 = PCLK1 = 170MHz (HSE=8M, PLL=170M, APB1=1) */
+static void FDCAN_Reconfigure(void)
+{
+    FDCAN_FilterTypeDef sFilterConfig;
+
+    HAL_FDCAN_DeInit(&hfdcan1);
+
+    hfdcan1.Instance = FDCAN1;
+    hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
+    hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
+    hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
+    hfdcan1.Init.AutoRetransmission = ENABLE;   /* 允许自动重传, 提高可靠性 */
+    hfdcan1.Init.TransmitPause = DISABLE;
+    hfdcan1.Init.ProtocolException = DISABLE;
+
+#if (CANOPEN_BAUDRATE == CANOPEN_BAUDRATE_1M)
+    hfdcan1.Init.NominalPrescaler = 10;
+#elif (CANOPEN_BAUDRATE == CANOPEN_BAUDRATE_500K)
+    hfdcan1.Init.NominalPrescaler = 20;
+#else /* 250K */
+    hfdcan1.Init.NominalPrescaler = 40;
+#endif
+    hfdcan1.Init.NominalSyncJumpWidth = 1;
+    hfdcan1.Init.NominalTimeSeg1 = 13;  /* 采样点 ~82% */
+    hfdcan1.Init.NominalTimeSeg2 = 3;
+
+    hfdcan1.Init.DataPrescaler = 1;
+    hfdcan1.Init.DataSyncJumpWidth = 1;
+    hfdcan1.Init.DataTimeSeg1 = 1;
+    hfdcan1.Init.DataTimeSeg2 = 1;
+
+    hfdcan1.Init.StdFiltersNbr = 8;
+    hfdcan1.Init.ExtFiltersNbr = 0;
+    hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
+
+    if (HAL_FDCAN_Init(&hfdcan1) != HAL_OK) {
+        printf("[CAN] FDCAN_Init FAILED\r\n");
+        return;
+    }
+
+    /* 配置标准 ID 滤波器: 接收 SDO 响应/TPDO/心跳 (0x180~0x7FF) */
+    sFilterConfig.IdType       = FDCAN_STANDARD_ID;
+    sFilterConfig.FilterIndex  = 0;
+    sFilterConfig.FilterType   = FDCAN_FILTER_RANGE;
+    sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+    sFilterConfig.FilterID1    = 0x180;
+    sFilterConfig.FilterID2    = 0x7FF;
+    if (HAL_FDCAN_ConfigFilter(&hfdcan1, &sFilterConfig) != HAL_OK) {
+        printf("[CAN] Filter config FAILED\r\n");
+    }
+
+    /* 全局滤波器: 拒绝未匹配的标准/扩展帧 */
+    HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,
+                                 FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
+
+    /* 使能 RX FIFO 0 新消息中断 */
+    HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+
+    /* 启动 FDCAN */
+    if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK) {
+        printf("[CAN] FDCAN_Start FAILED\r\n");
+        return;
+    }
+    can_ready = 1;
+    printf("[CAN] FDCAN started @ %s\r\n",
+#if (CANOPEN_BAUDRATE == CANOPEN_BAUDRATE_1M)
+           "1Mbps"
+#elif (CANOPEN_BAUDRATE == CANOPEN_BAUDRATE_500K)
+           "500kbps"
+#else
+           "250kbps"
+#endif
+           );
+}
+
+/* ======================== CAN 帧收发 ======================== */
+static int CAN_SendFrame(uint16_t id, const uint8_t *data, uint8_t len)
+{
+    FDCAN_TxHeaderTypeDef txHeader;
+    if (!can_ready) return -1;
+    if (len > 8) len = 8;
+
+    txHeader.Identifier = id;
+    txHeader.IdType = FDCAN_STANDARD_ID;
+    txHeader.TxFrameType = FDCAN_DATA_FRAME;
+    txHeader.DataLength = len << 16; /* FDCAN_DLC_BYTES_x */
+    txHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+    txHeader.BitRateSwitch = FDCAN_BRS_OFF;
+    txHeader.FDFormat = FDCAN_CLASSIC_CAN;
+    txHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+    txHeader.MessageMarker = 0;
+
+    if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &txHeader, (uint8_t *)data) != HAL_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+/* HAL 回调: RX FIFO 0 收到新消息 */
+void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
+{
+    FDCAN_RxHeaderTypeDef rxHeader;
+    uint8_t rxData[8];
+
+    if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0) return;
+
+    while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0) {
+        if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rxHeader, rxData) != HAL_OK)
+            break;
+
+        uint16_t id = (uint16_t)rxHeader.Identifier;
+        uint8_t  len = rxHeader.DataLength >> 16;
+
+        /* ---- SDO 响应 (0x580 + node) ---- */
+        if (id >= 0x580 && id <= 0x58F) {
+            uint8_t node = (uint8_t)(id - 0x580);
+            uint8_t cs = rxData[0];
+            (void)node;
+
+            if (cs == 0x60) {
+                /* 写成功 */
+                sdo_rx_len = 0;
+                sdo_result = 1;
+            } else if ((cs & 0xE0) == 0x40) {
+                /* 读成功 (expedited) */
+                sdo_rx_data = 0;
+                uint8_t n = (cs >> 2) & 0x03; /* 0=4bytes,1=3bytes,2=2bytes,3=1byte */
+                sdo_rx_len = (n == 0) ? 4 : (4 - n);
+                for (uint8_t i = 0; i < 4; i++)
+                    sdo_rx_data |= ((uint32_t)rxData[4 + i]) << (8 * i);
+                sdo_result = 1;
+            } else if (cs == 0x80) {
+                /* SDO 中止 */
+                sdo_result = 0; /* 失败 */
+            }
+            sdo_done = 1;
+        }
+        /* ---- TPDO1 (0x180 + node) ----
+         * 默认映射: 实际位置(4B) + 状态字(2B)
+         * 重配置后映射: 状态字(2B) + 实际速度(4B)
+         * 两种布局都解析, 按 6 字节帧处理:
+         *   - 若我们已重配置 TPDO1 (tpdo_reconfigured=1), 按 状态字+实际速度 解析
+         *   - 否则按默认 实际位置+状态字 解析 (状态字在末尾 2 字节)
+         */
+        else if (id >= 0x180 && id <= 0x18F) {
+            uint8_t node = (uint8_t)(id - 0x180);
+            if (node < 16 && len >= 6) {
+                if (servo_states[node].tpdo_reconfigured) {
+                    /* 重配置后: [0:1]=状态字, [2:5]=实际速度(DEC) */
+                    servo_states[node].statusword =
+                        (uint16_t)(rxData[0] | (rxData[1] << 8));
+                    servo_states[node].actual_velocity =
+                        dec_to_rpm((int32_t)(rxData[2] | (rxData[3] << 8) |
+                                             (rxData[4] << 16) | (rxData[5] << 24)));
+                } else {
+                    /* 默认: [0:3]=实际位置, [4:5]=状态字 */
+                    servo_states[node].statusword =
+                        (uint16_t)(rxData[4] | (rxData[5] << 8));
+                }
+                servo_states[node].last_update_ms = HAL_GetTick();
+            }
+        }
+        /* ---- 心跳 (0x700 + node): 可用于节点在线检测 ---- */
+        else if (id >= 0x700 && id <= 0x70F) {
+            uint8_t node = (uint8_t)(id - 0x700);
+            if (node < 16) {
+                servo_states[node].last_update_ms = HAL_GetTick();
+            }
+        }
+    }
+}
+
+/* ======================== SDO (expedited) ======================== */
+static int SDO_WaitDone(uint32_t timeout_ms)
+{
+    uint32_t start = HAL_GetTick();
+    while (!sdo_done) {
+        if ((HAL_GetTick() - start) >= timeout_ms) {
+            sdo_result = 2; /* 超时 */
+            sdo_done = 1;
+            return 0;
+        }
+    }
+    return (sdo_result == 1) ? 1 : 0;
+}
+
+int App_CANopen_SDO_Write(uint8_t node_id, uint16_t index, uint8_t subindex,
+                          uint32_t data, uint8_t data_len)
+{
+    uint8_t buf[8] = {0};
+    uint8_t cs;
+
+    switch (data_len) {
+        case 1: cs = 0x2F; break;
+        case 2: cs = 0x2B; break;
+        case 4: cs = 0x23; break;
+        default: cs = 0x23; data_len = 4; break;
+    }
+    buf[0] = cs;
+    buf[1] = (uint8_t)(index & 0xFF);
+    buf[2] = (uint8_t)((index >> 8) & 0xFF);
+    buf[3] = subindex;
+    buf[4] = (uint8_t)(data & 0xFF);
+    buf[5] = (uint8_t)((data >> 8) & 0xFF);
+    buf[6] = (uint8_t)((data >> 16) & 0xFF);
+    buf[7] = (uint8_t)((data >> 24) & 0xFF);
+
+    sdo_done = 0;
+    sdo_result = 0;
+    if (CAN_SendFrame((uint16_t)(0x600 + node_id), buf, 8) != 0) return -1;
+    return SDO_WaitDone(20) ? 0 : -1;
+}
+
+int App_CANopen_SDO_Read(uint8_t node_id, uint16_t index, uint8_t subindex,
+                         uint32_t *data, uint8_t *data_len)
+{
+    uint8_t buf[8] = {0};
+    buf[0] = 0x40;
+    buf[1] = (uint8_t)(index & 0xFF);
+    buf[2] = (uint8_t)((index >> 8) & 0xFF);
+    buf[3] = subindex;
+
+    sdo_done = 0;
+    sdo_result = 0;
+    if (CAN_SendFrame((uint16_t)(0x600 + node_id), buf, 8) != 0) return -1;
+    if (!SDO_WaitDone(20)) return -1;
+
+    if (data) *data = (uint32_t)sdo_rx_data;
+    if (data_len) *data_len = (uint8_t)sdo_rx_len;
+    return 0;
+}
+
+/* ======================== NMT ======================== */
+void App_CANopen_NMT(uint8_t node_id, uint8_t command)
+{
+    uint8_t buf[2];
+    buf[0] = command;
+    buf[1] = node_id;
+    CAN_SendFrame(0x000, buf, 2);
+}
+
+/* ======================== 初始化 ======================== */
+void App_CANopen_Init(void)
+{
+    memset((void *)servo_states, 0, sizeof(servo_states));
+    FDCAN_Reconfigure();
+}
+
+/* ======================== 电机控制 API ======================== */
+int App_Servo_SetMode(uint8_t node_id, int8_t mode)
+{
+    /* 0x6060 modes of operation, INT8 */
+    return App_CANopen_SDO_Write(node_id, 0x6060, 0x00, (uint32_t)(uint8_t)mode, 1);
+}
+
+int App_Servo_Enable(uint8_t node_id)
+{
+    /* 状态机: shutdown(6) -> switch_on(7) -> enable_operation(F) */
+    if (App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_SHUTDOWN, 2) != 0) return -1;
+    HAL_Delay(10);
+    if (App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_SWITCH_ON, 2) != 0) return -1;
+    HAL_Delay(10);
+    if (App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_ENABLE_OPERATION, 2) != 0) return -1;
+    return 0;
+}
+
+int App_Servo_Disable(uint8_t node_id)
+{
+    return App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_SHUTDOWN, 2);
+}
+
+int App_Servo_SetVelocity(uint8_t node_id, int32_t rpm)
+{
+    /* 0x60FF target velocity, INT32, 单位 DEC (内部单位)
+     * DEC = (rpm * 512 * 编码器分辨率) / 1875
+     */
+    int32_t dec = rpm_to_dec(rpm);
+    return App_CANopen_SDO_Write(node_id, 0x60FF, 0x00, (uint32_t)dec, 4);
+}
+
+int App_Servo_GetActualVelocity(uint8_t node_id, int32_t *rpm)
+{
+    uint32_t data; uint8_t len;
+    /* 优先使用 TPDO 缓存 (若该节点已重配置且新鲜), 否则 SDO 读取 0x606C */
+    if (node_id < 16 && servo_states[node_id].tpdo_reconfigured &&
+        (HAL_GetTick() - servo_states[node_id].last_update_ms) < 100) {
+        *rpm = servo_states[node_id].actual_velocity;
+        return 0;
+    }
+    if (App_CANopen_SDO_Read(node_id, 0x606C, 0x00, &data, &len) != 0) return -1;
+    /* 0x606C 实际速度, INT32, 单位 DEC, 需换算为 rpm */
+    *rpm = dec_to_rpm((int32_t)data);
+    return 0;
+}
+
+int App_Servo_GetStatusword(uint8_t node_id, uint16_t *status)
+{
+    if (node_id < 16 &&
+        (HAL_GetTick() - servo_states[node_id].last_update_ms) < 100) {
+        *status = servo_states[node_id].statusword;
+        return 0;
+    }
+    uint32_t data; uint8_t len;
+    if (App_CANopen_SDO_Read(node_id, 0x6041, 0x00, &data, &len) != 0) return -1;
+    *status = (uint16_t)data;
+    return 0;
+}
+
+/* ======================== TPDO1 重配置 ======================== */
+/* 将默认 TPDO1 映射(实际位置+状态字)改为 状态字+实际速度,
+ * 以便控制循环通过 PDO 快速获取速度反馈, 减少 SDO 读取开销。
+ * 映射: 0x60410010(状态字,16bit) + 0x606C0020(实际速度,32bit) = 6 字节
+ */
+static int TPDO1_Reconfigure(uint8_t node_id)
+{
+    uint32_t cobid = (uint32_t)(0x180 + node_id);
+
+    /* 1. 禁用 TPDO1 (设置 bit31) */
+    if (App_CANopen_SDO_Write(node_id, 0x1800, 0x01, 0x80000000u | cobid, 4) != 0)
+        return -1;
+
+    /* 2. 清空映射数量 */
+    if (App_CANopen_SDO_Write(node_id, 0x1A00, 0x00, 0, 1) != 0) return -1;
+
+    /* 3. 映射1: 状态字 0x6041.00 (16bit) */
+    if (App_CANopen_SDO_Write(node_id, 0x1A00, 0x01, 0x60410010u, 4) != 0) return -1;
+
+    /* 4. 映射2: 实际速度 0x606C.00 (32bit) */
+    if (App_CANopen_SDO_Write(node_id, 0x1A00, 0x02, 0x606C0020u, 4) != 0) return -1;
+
+    /* 5. 设置映射数量为 2 */
+    if (App_CANopen_SDO_Write(node_id, 0x1A00, 0x00, 2, 1) != 0) return -1;
+
+    /* 6. 传输类型: 异步 (0xFF) */
+    if (App_CANopen_SDO_Write(node_id, 0x1800, 0x02, 0xFF, 1) != 0) return -1;
+
+    /* 7. 事件定时器: 10ms 周期上报 */
+    if (App_CANopen_SDO_Write(node_id, 0x1800, 0x05, 10, 2) != 0) return -1;
+
+    /* 8. 使能 TPDO1 (清除 bit31) */
+    if (App_CANopen_SDO_Write(node_id, 0x1800, 0x01, cobid, 4) != 0) return -1;
+
+    return 0;
+}
+
+/* ======================== 启动/停止 ======================== */
+int App_CANopen_Start(void)
+{
+    if (!can_ready) App_CANopen_Init();
+
+    /* 1. NMT 启动所有节点 */
+    App_CANopen_NMT(0, 0x01);
+    HAL_Delay(50);
+
+    /* 2. 重配置 TPDO1 为 状态字+实际速度 (便于控制循环快速读取反馈) */
+    if (TPDO1_Reconfigure(CANOPEN_NODE_LEFT) == 0) {
+        servo_states[CANOPEN_NODE_LEFT].tpdo_reconfigured = 1;
+    } else {
+        printf("[CAN] LEFT TPDO1 reconfig FAIL\r\n");
+    }
+    if (TPDO1_Reconfigure(CANOPEN_NODE_RIGHT) == 0) {
+        servo_states[CANOPEN_NODE_RIGHT].tpdo_reconfigured = 1;
+    } else {
+        printf("[CAN] RIGHT TPDO1 reconfig FAIL\r\n");
+    }
+    HAL_Delay(20);
+
+    /* 3. 配置左右轮为立即速度模式 (-3) 并使能 */
+    if (App_Servo_SetMode(CANOPEN_NODE_LEFT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
+        printf("[CAN] LEFT set mode FAIL\r\n");
+    }
+    if (App_Servo_SetMode(CANOPEN_NODE_RIGHT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
+        printf("[CAN] RIGHT set mode FAIL\r\n");
+    }
+    HAL_Delay(20);
+
+    if (App_Servo_Enable(CANOPEN_NODE_LEFT) != 0) {
+        printf("[CAN] LEFT enable FAIL\r\n");
+    }
+    if (App_Servo_Enable(CANOPEN_NODE_RIGHT) != 0) {
+        printf("[CAN] RIGHT enable FAIL\r\n");
+    }
+    printf("[CAN] Servos enabled (velocity mode)\r\n");
+    return 0;
+}
+
+void App_CANopen_Stop(void)
+{
+    App_Servo_Disable(CANOPEN_NODE_LEFT);
+    App_Servo_Disable(CANOPEN_NODE_RIGHT);
+}

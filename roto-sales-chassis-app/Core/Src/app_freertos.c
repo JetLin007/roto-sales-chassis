@@ -30,6 +30,8 @@
 #include "app_ymodem.h"
 #include "app_modbus.h"
 #include "port_uart.h"
+#include "app_canopen.h"
+#include "app_chassis.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -52,10 +54,11 @@
 
 /* USER CODE END Variables */
 osThreadId defaultTaskHandle;
+osThreadId chassisTaskHandle;
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
-
+void ChassisControlTask(void const * argument);
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void const * argument);
@@ -98,7 +101,12 @@ void MX_FREERTOS_Init(void) {
   }
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+  /* 底盘运动控制任务: 周期运行 PID + 速度规划 + CANopen 下发 */
+  osThreadDef(chassisTask, ChassisControlTask, osPriorityAboveNormal, 0, 1024);
+  chassisTaskHandle = osThreadCreate(osThread(chassisTask), NULL);
+  if (chassisTaskHandle == NULL) {
+      printf("[FATAL] Chassis task creation FAILED!\r\n");
+  }
   /* USER CODE END RTOS_THREADS */
 
 }
@@ -194,5 +202,39 @@ void StartDefaultTask(void const * argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+
+/**
+  * @brief  底盘运动控制任务
+  *         - 初始化 CANopen (FDCAN + 伺服使能)
+  *         - 周期运行底盘控制循环 (PID + 速度规划 + 速度下发)
+  */
+void ChassisControlTask(void const * argument)
+{
+    (void)argument;
+
+    /* 等待系统稳定 */
+    osDelay(200);
+
+    /* 初始化底盘 (PID 参数等) */
+    App_Chassis_Init();
+
+    /* 启动 CANopen: FDCAN + 伺服使能为速度模式 */
+    if (App_CANopen_Start() != 0) {
+        printf("[CHASSIS] CANopen start failed, retrying...\r\n");
+    }
+
+    printf("[CHASSIS] Control task started (period=%dms)\r\n", CHASSIS_CTRL_PERIOD_MS);
+
+    /* 示例: 原地不动 (线速度0, 角速度0) */
+    App_Chassis_SetTarget(0.0f, 0.0f);
+
+    for (;;)
+    {
+        /* 运行一次控制循环 */
+        App_Chassis_ControlLoop();
+
+        osDelay(CHASSIS_CTRL_PERIOD_MS);
+    }
+}
 
 /* USER CODE END Application */

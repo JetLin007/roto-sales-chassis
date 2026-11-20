@@ -1,0 +1,214 @@
+/**
+  ******************************************************************************
+  * @file    app_chassis.c
+  * @brief   底盘运动控制: 差速运动学 + PID + 速度规划(梯形加减速)
+  *
+  * 控制架构:
+  *   目标(v,w) -> 速度规划(梯形) -> 差速运动学 -> 左右轮目标rpm
+  *        -> 每轮PID(目标-实际) -> 下发给伺服驱动器
+  ******************************************************************************
+  */
+#include "app_chassis.h"
+#include "app_canopen.h"
+#include <math.h>
+#include <stdio.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+#endif
+
+/* ======================== PID 控制器 ======================== */
+typedef struct {
+    float kp, ki, kd;
+    float integral;
+    float prev_error;
+    float integral_limit;   /* 积分限幅 */
+    float output_limit;     /* 输出限幅 (rpm) */
+} pid_t;
+
+static float PID_Update(pid_t *p, float error, float dt)
+{
+    float derivative;
+
+    p->integral += error * dt;
+    /* 积分限幅 (抗积分饱和) */
+    if (p->integral > p->integral_limit)  p->integral = p->integral_limit;
+    if (p->integral < -p->integral_limit) p->integral = -p->integral_limit;
+
+    derivative = (error - p->prev_error) / dt;
+    p->prev_error = error;
+
+    float out = p->kp * error + p->ki * p->integral + p->kd * derivative;
+
+    if (out >  p->output_limit) out =  p->output_limit;
+    if (out < -p->output_limit) out = -p->output_limit;
+    return out;
+}
+
+static void PID_Reset(pid_t *p)
+{
+    p->integral = 0.0f;
+    p->prev_error = 0.0f;
+}
+
+/* ======================== 底盘状态 ======================== */
+typedef struct {
+    float target_linear;     /* m/s */
+    float target_angular;    /* rad/s */
+
+    float profiled_linear;   /* 规划后线速度 (经过梯形加减速) */
+    float profiled_angular;  /* 规划后角速度 */
+
+    float actual_linear;     /* 实测线速度 */
+    float actual_angular;    /* 实测角速度 */
+
+    int32_t target_left_rpm;
+    int32_t target_right_rpm;
+    int32_t actual_left_rpm;
+    int32_t actual_right_rpm;
+} chassis_t;
+
+static chassis_t chassis;
+static pid_t     pid_left;
+static pid_t     pid_right;
+
+/* PID 默认参数 (需根据实车调试) */
+static const pid_t PID_DEFAULT = {
+    .kp = 1.0f, .ki = 0.5f, .kd = 0.0f,
+    .integral_limit = 500.0f,
+    .output_limit   = 1000.0f,
+};
+
+/* ======================== 工具函数 ======================== */
+static inline float clampf(float v, float lo, float hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+/* 线速度 m/s -> 电机 rpm */
+static inline float mps_to_rpm(float mps)
+{
+    /* rpm = mps * 60 / (2*pi*R) * gear_ratio */
+    return mps * 60.0f / (2.0f * M_PI * CHASSIS_WHEEL_RADIUS_M) * CHASSIS_GEAR_RATIO;
+}
+
+/* 电机 rpm -> 线速度 m/s */
+static inline float rpm_to_mps(float rpm)
+{
+    return rpm * (2.0f * M_PI * CHASSIS_WHEEL_RADIUS_M) / 60.0f / CHASSIS_GEAR_RATIO;
+}
+
+/* ======================== 初始化 ======================== */
+void App_Chassis_Init(void)
+{
+    chassis.target_linear     = 0.0f;
+    chassis.target_angular    = 0.0f;
+    chassis.profiled_linear   = 0.0f;
+    chassis.profiled_angular  = 0.0f;
+    chassis.actual_linear     = 0.0f;
+    chassis.actual_angular    = 0.0f;
+    chassis.target_left_rpm   = 0;
+    chassis.target_right_rpm  = 0;
+    chassis.actual_left_rpm   = 0;
+    chassis.actual_right_rpm  = 0;
+
+    pid_left  = PID_DEFAULT;
+    pid_right = PID_DEFAULT;
+    PID_Reset(&pid_left);
+    PID_Reset(&pid_right);
+}
+
+/* ======================== 速度规划 (梯形加减速) ======================== */
+/* 在 dt 时间内, 将 cur 朝 target 推进, 最大变化率为 max_rate */
+static float ramp(float cur, float target, float max_rate, float dt)
+{
+    float diff = target - cur;
+    float max_step = max_rate * dt;
+    if (diff >  max_step) return cur + max_step;
+    if (diff < -max_step) return cur - max_step;
+    return target;
+}
+
+/* ======================== 设置目标 ======================== */
+void App_Chassis_SetTarget(float linear_mps, float angular_rps)
+{
+    chassis.target_linear  = clampf(linear_mps,  -CHASSIS_MAX_LINEAR_MPS,  CHASSIS_MAX_LINEAR_MPS);
+    chassis.target_angular = clampf(angular_rps, -CHASSIS_MAX_ANGULAR_RPS, CHASSIS_MAX_ANGULAR_RPS);
+}
+
+void App_Chassis_EmergencyStop(void)
+{
+    chassis.target_linear  = 0.0f;
+    chassis.target_angular = 0.0f;
+    chassis.profiled_linear  = 0.0f;
+    chassis.profiled_angular = 0.0f;
+    PID_Reset(&pid_left);
+    PID_Reset(&pid_right);
+    /* 立即下发零速 */
+    App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  0);
+    App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, 0);
+}
+
+void App_Chassis_GetStatus(float *target_linear, float *target_angular,
+                           float *actual_linear, float *actual_angular)
+{
+    if (target_linear)  *target_linear  = chassis.target_linear;
+    if (target_angular) *target_angular = chassis.target_angular;
+    if (actual_linear)  *actual_linear  = chassis.actual_linear;
+    if (actual_angular) *actual_angular = chassis.actual_angular;
+}
+
+/* ======================== 主控制循环 ======================== */
+void App_Chassis_ControlLoop(void)
+{
+    float dt = CHASSIS_CTRL_PERIOD_MS / 1000.0f;
+
+    /* 1. 速度规划: 对目标速度做梯形加减速, 避免冲击 */
+    chassis.profiled_linear = ramp(chassis.profiled_linear,
+                                   chassis.target_linear,
+                                   CHASSIS_MAX_ACCEL_MPS2, dt);
+    chassis.profiled_angular = ramp(chassis.profiled_angular,
+                                    chassis.target_angular,
+                                    CHASSIS_MAX_ALPHA_RPS2, dt);
+
+    /* 2. 差速运动学: (v, w) -> 左右轮线速度 -> rpm */
+    float v  = chassis.profiled_linear;
+    float w  = chassis.profiled_angular;
+    float half_base = CHASSIS_WHEEL_BASE_M / 2.0f;
+
+    float left_mps  = v - w * half_base;
+    float right_mps = v + w * half_base;
+
+    int32_t left_target_rpm  = (int32_t)mps_to_rpm(left_mps);
+    int32_t right_target_rpm = (int32_t)mps_to_rpm(right_mps);
+
+    chassis.target_left_rpm  = left_target_rpm;
+    chassis.target_right_rpm = right_target_rpm;
+
+    /* 3. 读取左右轮实际速度 */
+    int32_t act_left = 0, act_right = 0;
+    App_Servo_GetActualVelocity(CANOPEN_NODE_LEFT,  &act_left);
+    App_Servo_GetActualVelocity(CANOPEN_NODE_RIGHT, &act_right);
+    chassis.actual_left_rpm  = act_left;
+    chassis.actual_right_rpm = act_right;
+
+    /* 4. 每轮 PID 修正: 目标 rpm - 实际 rpm -> 修正量, 叠加到目标下发 */
+    float err_left  = (float)left_target_rpm  - (float)act_left;
+    float err_right = (float)right_target_rpm - (float)act_right;
+
+    float corr_left  = PID_Update(&pid_left,  err_left,  dt);
+    float corr_right = PID_Update(&pid_right, err_right, dt);
+
+    int32_t cmd_left  = (int32_t)(left_target_rpm  + corr_left);
+    int32_t cmd_right = (int32_t)(right_target_rpm + corr_right);
+
+    /* 5. 下发给伺服驱动器 */
+    App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  cmd_left);
+    App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, cmd_right);
+
+    /* 6. 计算机体实际速度 */
+    float act_left_mps  = rpm_to_mps((float)act_left);
+    float act_right_mps = rpm_to_mps((float)act_right);
+    chassis.actual_linear  = (act_left_mps + act_right_mps) / 2.0f;
+    chassis.actual_angular = (act_right_mps - act_left_mps) / CHASSIS_WHEEL_BASE_M;
+}
