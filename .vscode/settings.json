@@ -1,6 +1,6 @@
 {
     "cmake.cmakePath": "E:/Program Files/CMake/bin/cmake.exe",
-    "cmake.sourceDirectory": "E:/workspace/Develop-Coding/roto-sales-chassis/roto-sales-chassis-boot",
+    "cmake.sourceDirectory": "E:/workspace/Develop-Coding/roto-sales-chassis/roto-sales-chassis-app",
     "cmake.generator": "Ninja",
     "cmake.configureOnOpen": false,
     "cmake.buildDirectory": "${workspaceFolder}/build",

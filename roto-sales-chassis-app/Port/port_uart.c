@@ -1,6 +1,7 @@
 #include "port_uart.h"
 #include "main.h" // 包含 huart3 等底层句柄
 #include "app_ymodem.h"
+#include "app_coffee.h"
 #include <stdio.h>
 
 extern UART_HandleTypeDef huart3;
@@ -110,6 +111,9 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
                 g_rx_rearm_fail_count++;
             }
         }
+    } else if (huart->Instance == USART2) {
+        /* 咖啡机 RS232 串口接收出错: 重新武装 DMA 空闲接收 */
+        App_Coffee_OnError();
     }
 }
 

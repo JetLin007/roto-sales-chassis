@@ -69,6 +69,9 @@ include_directories(
     Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2
     Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F
     
+    # 第三方库: cJSON (咖啡机协议 JSON 解析)
+    Middlewares/Third_Party/cJSON
+    
     # 自己的目录
     App
     Port
@@ -86,6 +89,7 @@ file(GLOB_RECURSE ALL_C_SOURCES
     "Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F/*.c"
     "Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS/*.c"
     "Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/*.c"
+    "Middlewares/Third_Party/cJSON/*.c"
     "App/*.c"
     "Port/*.c"
 )

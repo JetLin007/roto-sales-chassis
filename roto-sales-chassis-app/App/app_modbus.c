@@ -2,6 +2,7 @@
 #include "main.h"
 #include "app_ota_download.h"
 #include "app_ymodem.h"
+#include "app_coffee.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -89,5 +90,10 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
         __HAL_UART_CLEAR_IDLEFLAG(&huart3);
         __HAL_UART_ENABLE_IT(&huart3, UART_IT_IDLE);
         HAL_UARTEx_ReceiveToIdle_DMA(&huart3, rx_dma_buf, MODBUS_RX_BUF_SIZE);
+    }
+    else if (huart->Instance == USART2 && huart->RxEventType == HAL_UART_RXEVENT_IDLE)
+    {
+        /* 咖啡机 RS232 串口: 交给咖啡机应用层处理 (内部会重新武装接收) */
+        App_Coffee_RxEvent(Size);
     }
 }

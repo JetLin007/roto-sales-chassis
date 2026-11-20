@@ -29,6 +29,7 @@
 #include "app_ota_download.h"
 #include "app_ymodem.h"
 #include "app_modbus.h"
+#include "app_coffee.h"
 #include "port_uart.h"
 /* USER CODE END Includes */
 
@@ -90,7 +91,7 @@ void MX_FREERTOS_Init(void) {
 
   /* Create the thread(s) */
   /* definition and creation of defaultTask */
-  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 512);
+  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 4096);
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   if (defaultTaskHandle == NULL) {
@@ -118,6 +119,10 @@ void StartDefaultTask(void const * argument)
   App_Modbus_Start();
   
   printf("[APP] Modbus DMA started.\r\n");
+
+  /* 2. 初始化咖啡机 RS232 协议 (USART2: PD5/PD6) */
+  App_Coffee_Init();
+
   osDelay(1000); 
   printf("[APP] System Ready. Modbus RTU is running.\r\n");
 
@@ -186,6 +191,9 @@ void StartDefaultTask(void const * argument)
         }
     }
     
+    /* 咖啡机 RS232 协议处理 (收帧/心跳/模拟制作) */
+    App_Coffee_Process();
+
     osDelay(10); // 让出 CPU
   }
   
