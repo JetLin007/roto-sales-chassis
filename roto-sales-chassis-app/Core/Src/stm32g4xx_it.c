@@ -91,23 +91,43 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-  {
-    const char msg[] = "\r\n*** HARDFAULT ***\r\n";
-    HAL_UART_Transmit(&huart1, (uint8_t *)msg, sizeof(msg) - 1, 1000);
-    /* 尝试打印故障寄存器 */
-    char buf[96];
-    int n = snprintf(buf, sizeof(buf),
-      "SCB->CFSR=0x%08lX HFSR=0x%08lX MMFAR=0x%08lX BFAR=0x%08lX\r\n",
-      (unsigned long)SCB->CFSR, (unsigned long)SCB->HFSR,
-      (unsigned long)SCB->MMFAR, (unsigned long)SCB->BFAR);
-    HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, 1000);
-  }
+  /* 获取异常入口时的栈帧指针 (MSP 或 PSP) */
+  __asm volatile(
+      "tst lr, #4\n"
+      "ite eq\n"
+      "mrseq r0, msp\n"
+      "mrsne r0, psp\n"
+      "b HardFault_Dump\n"
+  );
   /* USER CODE END HardFault_IRQn 0 */
-  while (1)
-  {
+  while (1) {
     /* USER CODE BEGIN W1_HardFault_IRQn 0 */
     /* USER CODE END W1_HardFault_IRQn 0 */
   }
+}
+
+void HardFault_Dump(uint32_t *stack_frame)
+{
+    const char msg[] = "\r\n*** HARDFAULT ***\r\n";
+    HAL_UART_Transmit(&huart1, (uint8_t *)msg, sizeof(msg) - 1, 1000);
+
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf),
+      "r0=0x%08lX r1=0x%08lX r2=0x%08lX r3=0x%08lX\r\n"
+      "r12=0x%08lX lr=0x%08lX pc=0x%08lX xpsr=0x%08lX\r\n",
+      (unsigned long)stack_frame[0], (unsigned long)stack_frame[1],
+      (unsigned long)stack_frame[2], (unsigned long)stack_frame[3],
+      (unsigned long)stack_frame[4], (unsigned long)stack_frame[5],
+      (unsigned long)stack_frame[6], (unsigned long)stack_frame[7]);
+    HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, 1000);
+
+    n = snprintf(buf, sizeof(buf),
+      "CFSR=0x%08lX HFSR=0x%08lX MMFAR=0x%08lX BFAR=0x%08lX\r\n",
+      (unsigned long)SCB->CFSR, (unsigned long)SCB->HFSR,
+      (unsigned long)SCB->MMFAR, (unsigned long)SCB->BFAR);
+    HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, 1000);
+
+    while(1);
 }
 
 /**

@@ -31,6 +31,7 @@
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H
 
+#define configCHECK_FOR_STACK_OVERFLOW      2
 /*-----------------------------------------------------------
  * Application specific definitions.
  *

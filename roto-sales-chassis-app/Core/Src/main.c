@@ -195,7 +195,14 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+    (void)xTask;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "\r\n*** STACK OVERFLOW: %s ***\r\n", pcTaskName);
+    HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, 1000);
+    while(1);
+}
 /* USER CODE END 4 */
 
 /**

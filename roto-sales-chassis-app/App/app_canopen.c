@@ -120,7 +120,7 @@ static int CAN_SendFrame(uint16_t id, const uint8_t *data, uint8_t len)
     txHeader.Identifier = id;
     txHeader.IdType = FDCAN_STANDARD_ID;
     txHeader.TxFrameType = FDCAN_DATA_FRAME;
-    txHeader.DataLength = len << 16; /* FDCAN_DLC_BYTES_x */
+    txHeader.DataLength = len; /* DLC 值 0~15, HAL 内部左移 16 位写入 TX 元素 */
     txHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
     txHeader.BitRateSwitch = FDCAN_BRS_OFF;
     txHeader.FDFormat = FDCAN_CLASSIC_CAN;
@@ -146,7 +146,9 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             break;
 
         uint16_t id = (uint16_t)rxHeader.Identifier;
-        uint8_t  len = rxHeader.DataLength >> 16;
+        /* DataLength 是 DLC 值 0~15, 转换为字节数 */
+        static const uint8_t dlc_to_bytes[] = {0,1,2,3,4,5,6,7,8,12,16,20,24,32,48,64};
+        uint8_t len = (rxHeader.DataLength <= 15) ? dlc_to_bytes[rxHeader.DataLength] : 8;
 
         /* ---- SDO 响应 (0x580 + node) ---- */
         if (id >= 0x580 && id <= 0x58F) {
@@ -221,6 +223,16 @@ static int SDO_WaitDone(uint32_t timeout_ms)
     return (sdo_result == 1) ? 1 : 0;
 }
 
+/* 读取并打印 CAN 错误计数器, 用于诊断总线问题 */
+static void CAN_DumpErrorCounters(const char *tag)
+{
+    FDCAN_ErrorCountersTypeDef ec;
+    HAL_FDCAN_GetErrorCounters(&hfdcan1, &ec);
+    printf("[CAN] %s TEC=%lu REC=%lu LEC=0x%lx EALC=0x%lx\r\n",
+           tag, (unsigned long)ec.TxErrorCnt, (unsigned long)ec.RxErrorCnt,
+           (unsigned long)ec.ErrorLogging, (unsigned long)ec.RxErrorPassive);
+}
+
 int App_CANopen_SDO_Write(uint8_t node_id, uint16_t index, uint8_t subindex,
                           uint32_t data, uint8_t data_len)
 {
@@ -244,8 +256,17 @@ int App_CANopen_SDO_Write(uint8_t node_id, uint16_t index, uint8_t subindex,
 
     sdo_done = 0;
     sdo_result = 0;
-    if (CAN_SendFrame((uint16_t)(0x600 + node_id), buf, 8) != 0) return -1;
-    return SDO_WaitDone(20) ? 0 : -1;
+    if (CAN_SendFrame((uint16_t)(0x600 + node_id), buf, 8) != 0) {
+        printf("[SDO] node=%d write 0x%04X.%d SEND FAIL\r\n", node_id, index, subindex);
+        return -1;
+    }
+    if (!SDO_WaitDone(50)) {
+        printf("[SDO] node=%d write 0x%04X.%d %s\r\n",
+               node_id, index, subindex,
+               (sdo_result == 2) ? "TIMEOUT" : "ABORT");
+        return -1;
+    }
+    return 0;
 }
 
 int App_CANopen_SDO_Read(uint8_t node_id, uint16_t index, uint8_t subindex,
@@ -385,9 +406,15 @@ int App_CANopen_Start(void)
 {
     if (!can_ready) App_CANopen_Init();
 
+    /* 诊断: 打印初始错误计数器 */
+    CAN_DumpErrorCounters("init");
+
     /* 1. NMT 启动所有节点 */
     App_CANopen_NMT(0, 0x01);
-    HAL_Delay(50);
+    HAL_Delay(100);
+
+    /* 诊断: NMT 后错误计数器 (TEC>0 说明帧无 ACK, 总线无其他节点或波特率不匹配) */
+    CAN_DumpErrorCounters("after NMT");
 
     /* 2. 重配置 TPDO1 为 状态字+实际速度 (便于控制循环快速读取反馈) */
     if (TPDO1_Reconfigure(CANOPEN_NODE_LEFT) == 0) {
@@ -400,7 +427,7 @@ int App_CANopen_Start(void)
     } else {
         printf("[CAN] RIGHT TPDO1 reconfig FAIL\r\n");
     }
-    HAL_Delay(20);
+    HAL_Delay(50);
 
     /* 3. 配置左右轮为立即速度模式 (-3) 并使能 */
     if (App_Servo_SetMode(CANOPEN_NODE_LEFT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
@@ -409,7 +436,7 @@ int App_CANopen_Start(void)
     if (App_Servo_SetMode(CANOPEN_NODE_RIGHT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
         printf("[CAN] RIGHT set mode FAIL\r\n");
     }
-    HAL_Delay(20);
+    HAL_Delay(50);
 
     if (App_Servo_Enable(CANOPEN_NODE_LEFT) != 0) {
         printf("[CAN] LEFT enable FAIL\r\n");
