@@ -110,6 +110,75 @@ static void FDCAN_Reconfigure(void)
            );
 }
 
+/* 自动波特率检测: 依次尝试 500K/1M/250K, 返回能收到 ACK 的波特率 */
+static uint8_t CAN_AutoBaudDetect(void)
+{
+    uint8_t bauds[] = {CANOPEN_BAUDRATE_500K, CANOPEN_BAUDRATE_1M, CANOPEN_BAUDRATE_250K};
+    const char *names[] = {"500K", "1M", "250K"};
+    uint8_t nmt_frame[2] = {0x01, 0x00};
+
+    printf("[CAN] Auto baud detect...\r\n");
+
+    for (int i = 0; i < 3; i++) {
+        /* 按当前波特率重新配置 FDCAN (关闭自动重传) */
+        HAL_FDCAN_DeInit(&hfdcan1);
+        hfdcan1.Instance = FDCAN1;
+        hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
+        hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
+        hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
+        hfdcan1.Init.AutoRetransmission = DISABLE;
+        hfdcan1.Init.TransmitPause = DISABLE;
+        hfdcan1.Init.ProtocolException = DISABLE;
+        switch (bauds[i]) {
+        case CANOPEN_BAUDRATE_1M:   hfdcan1.Init.NominalPrescaler = 10; break;
+        case CANOPEN_BAUDRATE_500K: hfdcan1.Init.NominalPrescaler = 20; break;
+        default:                    hfdcan1.Init.NominalPrescaler = 40; break;
+        }
+        hfdcan1.Init.NominalSyncJumpWidth = 1;
+        hfdcan1.Init.NominalTimeSeg1 = 13;
+        hfdcan1.Init.NominalTimeSeg2 = 3;
+        hfdcan1.Init.DataPrescaler = 1;
+        hfdcan1.Init.DataSyncJumpWidth = 1;
+        hfdcan1.Init.DataTimeSeg1 = 1;
+        hfdcan1.Init.DataTimeSeg2 = 1;
+        hfdcan1.Init.StdFiltersNbr = 8;
+        hfdcan1.Init.ExtFiltersNbr = 0;
+        hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
+        HAL_FDCAN_Init(&hfdcan1);
+        HAL_FDCAN_Start(&hfdcan1);
+
+        /* 清空错误计数器 */
+        hfdcan1.Instance->ECR = 0;
+
+        /* 发送 NMT 帧 */
+        FDCAN_TxHeaderTypeDef tx = {0};
+        tx.Identifier = 0x000;
+        tx.IdType = FDCAN_STANDARD_ID;
+        tx.TxFrameType = FDCAN_DATA_FRAME;
+        tx.DataLength = 2;
+        tx.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+        tx.BitRateSwitch = FDCAN_BRS_OFF;
+        tx.FDFormat = FDCAN_CLASSIC_CAN;
+        tx.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+        tx.MessageMarker = 0;
+        HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &tx, nmt_frame);
+
+        HAL_Delay(30);
+
+        FDCAN_ErrorCountersTypeDef ec;
+        HAL_FDCAN_GetErrorCounters(&hfdcan1, &ec);
+        printf("[CAN]   try %s: TEC=%lu\r\n", names[i], (unsigned long)ec.TxErrorCnt);
+
+        if (ec.TxErrorCnt == 0) {
+            printf("[CAN]   %s ACK OK!\r\n", names[i]);
+            return bauds[i];
+        }
+    }
+
+    printf("[CAN] Auto baud detect FAILED (no ACK at any rate)\r\n");
+    return CANOPEN_BAUDRATE;
+}
+
 /* ======================== CAN 帧收发 ======================== */
 static int CAN_SendFrame(uint16_t id, const uint8_t *data, uint8_t len)
 {
@@ -301,7 +370,55 @@ void App_CANopen_NMT(uint8_t node_id, uint8_t command)
 void App_CANopen_Init(void)
 {
     memset((void *)servo_states, 0, sizeof(servo_states));
-    FDCAN_Reconfigure();
+
+    /* 自动检测波特率 (尝试 500K/1M/250K) */
+    uint8_t detected = CAN_AutoBaudDetect();
+
+    /* 用检测到的波特率重新配置 (开启滤波+自动重传) */
+    if (detected != CANOPEN_BAUDRATE) {
+        /* 临时覆盖宏, 直接配置 */
+        HAL_FDCAN_DeInit(&hfdcan1);
+        hfdcan1.Instance = FDCAN1;
+        hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
+        hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
+        hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
+        hfdcan1.Init.AutoRetransmission = ENABLE;
+        hfdcan1.Init.TransmitPause = DISABLE;
+        hfdcan1.Init.ProtocolException = DISABLE;
+        switch (detected) {
+        case CANOPEN_BAUDRATE_1M:   hfdcan1.Init.NominalPrescaler = 10; break;
+        case CANOPEN_BAUDRATE_500K: hfdcan1.Init.NominalPrescaler = 20; break;
+        default:                    hfdcan1.Init.NominalPrescaler = 40; break;
+        }
+        hfdcan1.Init.NominalSyncJumpWidth = 1;
+        hfdcan1.Init.NominalTimeSeg1 = 13;
+        hfdcan1.Init.NominalTimeSeg2 = 3;
+        hfdcan1.Init.DataPrescaler = 1;
+        hfdcan1.Init.DataSyncJumpWidth = 1;
+        hfdcan1.Init.DataTimeSeg1 = 1;
+        hfdcan1.Init.DataTimeSeg2 = 1;
+        hfdcan1.Init.StdFiltersNbr = 8;
+        hfdcan1.Init.ExtFiltersNbr = 0;
+        hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
+        HAL_FDCAN_Init(&hfdcan1);
+
+        FDCAN_FilterTypeDef sFilterConfig = {0};
+        sFilterConfig.IdType       = FDCAN_STANDARD_ID;
+        sFilterConfig.FilterIndex  = 0;
+        sFilterConfig.FilterType   = FDCAN_FILTER_RANGE;
+        sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+        sFilterConfig.FilterID1    = 0x180;
+        sFilterConfig.FilterID2    = 0x7FF;
+        HAL_FDCAN_ConfigFilter(&hfdcan1, &sFilterConfig);
+        HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,
+                                     FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
+        HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+        HAL_FDCAN_Start(&hfdcan1);
+        can_ready = 1;
+        printf("[CAN] Using detected baud rate\r\n");
+    } else {
+        FDCAN_Reconfigure();
+    }
 }
 
 /* ======================== 电机控制 API ======================== */
@@ -313,12 +430,61 @@ int App_Servo_SetMode(uint8_t node_id, int8_t mode)
 
 int App_Servo_Enable(uint8_t node_id)
 {
-    /* 状态机: shutdown(6) -> switch_on(7) -> enable_operation(F) */
+    uint16_t sw = 0;
+    uint32_t data; uint8_t len;
+
+    /* 步骤0: 清除故障 (控制字 bit7=1, 0x0080) */
+    App_Servo_GetStatusword(node_id, &sw);
+    if (sw & 0x0008) {  /* bit3 = Fault */
+        printf("[CAN] node=%d in FAULT state (sw=0x%04X), resetting...\r\n", node_id, sw);
+
+        /* 读取错误码 (0x1001 错误寄存器, 0x1003 错误历史) */
+        if (App_CANopen_SDO_Read(node_id, 0x1001, 0x00, &data, &len) == 0) {
+            printf("[CAN] node=%d error register(0x1001)=0x%02X\r\n", node_id, (uint8_t)data);
+        }
+        if (App_CANopen_SDO_Read(node_id, 0x1003, 0x01, &data, &len) == 0) {
+            printf("[CAN] node=%d last error(0x1003.1)=0x%08X\r\n", node_id, data);
+        }
+
+        App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_FAULT_RESET, 2);
+        HAL_Delay(50);
+        App_CANopen_SDO_Write(node_id, 0x6040, 0x00, 0x0000, 2);
+        HAL_Delay(20);
+        App_Servo_GetStatusword(node_id, &sw);
+        printf("[CAN] node=%d after FAULT_RESET: sw=0x%04X\r\n", node_id, sw);
+    }
+
+    /* 步骤1: shutdown (0x0006) -> Ready to Switch On */
     if (App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_SHUTDOWN, 2) != 0) return -1;
-    HAL_Delay(10);
+    HAL_Delay(20);
+    App_Servo_GetStatusword(node_id, &sw);
+    printf("[CAN] node=%d after SHUTDOWN: sw=0x%04X\r\n", node_id, sw);
+
+    /* 步骤2: switch on (0x0007) -> Switched On */
     if (App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_SWITCH_ON, 2) != 0) return -1;
+    HAL_Delay(20);
+    App_Servo_GetStatusword(node_id, &sw);
+    printf("[CAN] node=%d after SWITCH_ON: sw=0x%04X\r\n", node_id, sw);
+
+    /* 如果 SWITCH_ON 后进入故障, 读取错误码 */
+    if (sw & 0x0008) {
+        if (App_CANopen_SDO_Read(node_id, 0x1001, 0x00, &data, &len) == 0) {
+            printf("[CAN] node=%d FAULT! error register(0x1001)=0x%02X\r\n", node_id, (uint8_t)data);
+        }
+        if (App_CANopen_SDO_Read(node_id, 0x1003, 0x01, &data, &len) == 0) {
+            printf("[CAN] node=%d FAULT! last error(0x1003.1)=0x%08X\r\n", node_id, data);
+        }
+    }
+
+    /* 步骤3: enable operation (0x000F) -> Operation Enabled
+     * Kinco 速度模式: 需先设置目标速度再使能 */
+    App_Servo_SetVelocity(node_id, 0);
     HAL_Delay(10);
     if (App_CANopen_SDO_Write(node_id, 0x6040, 0x00, CW_ENABLE_OPERATION, 2) != 0) return -1;
+    HAL_Delay(20);
+    App_Servo_GetStatusword(node_id, &sw);
+    printf("[CAN] node=%d after ENABLE_OP: sw=0x%04X (expect 0x0237)\r\n", node_id, sw);
+
     return 0;
 }
 
@@ -413,43 +579,58 @@ int App_CANopen_Start(void)
     App_CANopen_NMT(0, 0x01);
     HAL_Delay(100);
 
-    /* 诊断: NMT 后错误计数器 (TEC>0 说明帧无 ACK, 总线无其他节点或波特率不匹配) */
+    /* 诊断: NMT 后错误计数器 (TEC>0 说明帧无 ACK) */
     CAN_DumpErrorCounters("after NMT");
 
-    /* 2. 重配置 TPDO1 为 状态字+实际速度 (便于控制循环快速读取反馈) */
+    /* 2. 重配置 TPDO1 为 状态字+实际速度 */
     if (TPDO1_Reconfigure(CANOPEN_NODE_LEFT) == 0) {
         servo_states[CANOPEN_NODE_LEFT].tpdo_reconfigured = 1;
     } else {
         printf("[CAN] LEFT TPDO1 reconfig FAIL\r\n");
     }
+#if !CANOPEN_SINGLE_NODE_TEST
     if (TPDO1_Reconfigure(CANOPEN_NODE_RIGHT) == 0) {
         servo_states[CANOPEN_NODE_RIGHT].tpdo_reconfigured = 1;
     } else {
         printf("[CAN] RIGHT TPDO1 reconfig FAIL\r\n");
     }
+#endif
     HAL_Delay(50);
 
-    /* 3. 配置左右轮为立即速度模式 (-3) 并使能 */
+    /* 3. 配置为立即速度模式 (-3) 并使能 */
     if (App_Servo_SetMode(CANOPEN_NODE_LEFT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
         printf("[CAN] LEFT set mode FAIL\r\n");
     }
+#if !CANOPEN_SINGLE_NODE_TEST
     if (App_Servo_SetMode(CANOPEN_NODE_RIGHT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
         printf("[CAN] RIGHT set mode FAIL\r\n");
     }
+#endif
     HAL_Delay(50);
 
     if (App_Servo_Enable(CANOPEN_NODE_LEFT) != 0) {
         printf("[CAN] LEFT enable FAIL\r\n");
     }
+#if !CANOPEN_SINGLE_NODE_TEST
     if (App_Servo_Enable(CANOPEN_NODE_RIGHT) != 0) {
         printf("[CAN] RIGHT enable FAIL\r\n");
     }
+#endif
     printf("[CAN] Servos enabled (velocity mode)\r\n");
+
+    /* 诊断: 读取状态字确认驱动器进入 Operation Enabled (0x0037) */
+    HAL_Delay(20);
+    uint16_t sw = 0;
+    App_Servo_GetStatusword(CANOPEN_NODE_LEFT, &sw);
+    printf("[CAN] LEFT statusword=0x%04X (expect 0x0037=OpEnabled)\r\n", sw);
+
     return 0;
 }
 
 void App_CANopen_Stop(void)
 {
     App_Servo_Disable(CANOPEN_NODE_LEFT);
+#if !CANOPEN_SINGLE_NODE_TEST
     App_Servo_Disable(CANOPEN_NODE_RIGHT);
+#endif
 }

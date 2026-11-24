@@ -225,8 +225,13 @@ void ChassisControlTask(void const * argument)
 
     printf("[CHASSIS] Control task started (period=%dms)\r\n", CHASSIS_CTRL_PERIOD_MS);
 
-    /* 示例: 原地不动 (线速度0, 角速度0) */
+#if CANOPEN_SINGLE_NODE_TEST
+    /* 单节点测试: 低速前进验证电机运行 (线速度 0.1 m/s, 角速度 0) */
+    App_Chassis_SetTarget(0.1f, 0.0f);
+#else
+    /* 双电机: 原地不动 */
     App_Chassis_SetTarget(0.0f, 0.0f);
+#endif
 
     for (;;)
     {

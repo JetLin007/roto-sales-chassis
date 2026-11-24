@@ -10,6 +10,7 @@
   */
 #include "app_chassis.h"
 #include "app_canopen.h"
+#include "main.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -146,7 +147,9 @@ void App_Chassis_EmergencyStop(void)
     PID_Reset(&pid_right);
     /* 立即下发零速 */
     App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  0);
+#if !CANOPEN_SINGLE_NODE_TEST
     App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, 0);
+#endif
 }
 
 void App_Chassis_GetStatus(float *target_linear, float *target_angular,
@@ -187,8 +190,12 @@ void App_Chassis_ControlLoop(void)
 
     /* 3. 读取左右轮实际速度 */
     int32_t act_left = 0, act_right = 0;
-    App_Servo_GetActualVelocity(CANOPEN_NODE_LEFT,  &act_left);
-    App_Servo_GetActualVelocity(CANOPEN_NODE_RIGHT, &act_right);
+    int ret_left = App_Servo_GetActualVelocity(CANOPEN_NODE_LEFT,  &act_left);
+#if !CANOPEN_SINGLE_NODE_TEST
+    int ret_right = App_Servo_GetActualVelocity(CANOPEN_NODE_RIGHT, &act_right);
+#else
+    int ret_right = 0;
+#endif
     chassis.actual_left_rpm  = act_left;
     chassis.actual_right_rpm = act_right;
 
@@ -204,11 +211,27 @@ void App_Chassis_ControlLoop(void)
 
     /* 5. 下发给伺服驱动器 */
     App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  cmd_left);
+#if !CANOPEN_SINGLE_NODE_TEST
     App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, cmd_right);
+#else
+    (void)cmd_right;
+#endif
 
     /* 6. 计算机体实际速度 */
     float act_left_mps  = rpm_to_mps((float)act_left);
     float act_right_mps = rpm_to_mps((float)act_right);
     chassis.actual_linear  = (act_left_mps + act_right_mps) / 2.0f;
     chassis.actual_angular = (act_right_mps - act_left_mps) / CHASSIS_WHEEL_BASE_M;
+
+    /* 7. 诊断: 每秒打印一次目标/实际速度 + 状态字 */
+    static uint32_t last_print_ms = 0;
+    uint32_t now = HAL_GetTick();
+    if (now - last_print_ms >= 1000) {
+        last_print_ms = now;
+        uint16_t sw = 0;
+        App_Servo_GetStatusword(CANOPEN_NODE_LEFT, &sw);
+        printf("[CHASSIS] L: tgt=%ld act=%ld(ret=%d) sw=0x%04X | R: tgt=%ld act=%ld\r\n",
+               (long)left_target_rpm, (long)act_left, ret_left, sw,
+               (long)right_target_rpm, (long)act_right);
+    }
 }

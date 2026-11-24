@@ -9,7 +9,7 @@
 #define CANOPEN_BAUDRATE_500K    2
 #define CANOPEN_BAUDRATE_250K    3
 #ifndef CANOPEN_BAUDRATE
-#define CANOPEN_BAUDRATE         CANOPEN_BAUDRATE_1M
+#define CANOPEN_BAUDRATE         CANOPEN_BAUDRATE_500K
 #endif
 
 /* ======================== 节点 ID ======================== */
@@ -19,6 +19,13 @@
 #endif
 #ifndef CANOPEN_NODE_RIGHT
 #define CANOPEN_NODE_RIGHT       2
+#endif
+
+/* 单节点测试模式: 只操作左节点 (ID=1), 跳过右节点
+ * 调试时设为 1, 双电机运行时设为 0
+ */
+#ifndef CANOPEN_SINGLE_NODE_TEST
+#define CANOPEN_SINGLE_NODE_TEST  1
 #endif
 
 /* ======================== 电机参数 ======================== */
