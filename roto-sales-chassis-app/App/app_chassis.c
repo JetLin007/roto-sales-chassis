@@ -146,8 +146,10 @@ void App_Chassis_EmergencyStop(void)
     PID_Reset(&pid_left);
     PID_Reset(&pid_right);
     /* 立即下发零速 */
+#if CANOPEN_SINGLE_NODE_TEST != 2
     App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  0);
-#if !CANOPEN_SINGLE_NODE_TEST
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, 0);
 #endif
 }
@@ -267,8 +269,12 @@ void App_Chassis_ControlLoop(void)
 
     /* 3. 读取左右轮实际速度 */
     int32_t act_left = 0, act_right = 0;
-    int ret_left = App_Servo_GetActualVelocity(CANOPEN_NODE_LEFT,  &act_left);
-#if !CANOPEN_SINGLE_NODE_TEST
+#if CANOPEN_SINGLE_NODE_TEST != 2
+    int ret_left = App_Servo_GetActualVelocity(CANOPEN_NODE_LEFT, &act_left);
+#else
+    int ret_left = 0;
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     int ret_right = App_Servo_GetActualVelocity(CANOPEN_NODE_RIGHT, &act_right);
 #else
     int ret_right = 0;
@@ -287,8 +293,12 @@ void App_Chassis_ControlLoop(void)
     int32_t cmd_right = (int32_t)(right_target_rpm + corr_right);
 
     /* 5. 下发给伺服驱动器 */
+#if CANOPEN_SINGLE_NODE_TEST != 2
     App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  cmd_left);
-#if !CANOPEN_SINGLE_NODE_TEST
+#else
+    (void)cmd_left;
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, cmd_right);
 #else
     (void)cmd_right;
@@ -305,10 +315,15 @@ void App_Chassis_ControlLoop(void)
     uint32_t now = HAL_GetTick();
     if (now - last_print_ms >= 1000) {
         last_print_ms = now;
-        uint16_t sw = 0;
-        App_Servo_GetStatusword(CANOPEN_NODE_LEFT, &sw);
-        printf("[CHASSIS] L: tgt=%ld act=%ld(ret=%d) sw=0x%04X | R: tgt=%ld act=%ld\r\n",
-               (long)left_target_rpm, (long)act_left, ret_left, sw,
-               (long)right_target_rpm, (long)act_right);
+        uint16_t sw_l = 0, sw_r = 0;
+#if CANOPEN_SINGLE_NODE_TEST != 2
+        App_Servo_GetStatusword(CANOPEN_NODE_LEFT, &sw_l);
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
+        App_Servo_GetStatusword(CANOPEN_NODE_RIGHT, &sw_r);
+#endif
+        printf("[CHASSIS] L: tgt=%ld act=%ld(ret=%d) sw=0x%04X | R: tgt=%ld act=%ld(ret=%d) sw=0x%04X\r\n",
+               (long)left_target_rpm, (long)act_left, ret_left, sw_l,
+               (long)right_target_rpm, (long)act_right, ret_right, sw_r);
     }
 }

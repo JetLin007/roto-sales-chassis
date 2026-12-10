@@ -583,12 +583,14 @@ int App_CANopen_Start(void)
     CAN_DumpErrorCounters("after NMT");
 
     /* 2. 重配置 TPDO1 为 状态字+实际速度 */
+#if CANOPEN_SINGLE_NODE_TEST != 2
     if (TPDO1_Reconfigure(CANOPEN_NODE_LEFT) == 0) {
         servo_states[CANOPEN_NODE_LEFT].tpdo_reconfigured = 1;
     } else {
         printf("[CAN] LEFT TPDO1 reconfig FAIL\r\n");
     }
-#if !CANOPEN_SINGLE_NODE_TEST
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     if (TPDO1_Reconfigure(CANOPEN_NODE_RIGHT) == 0) {
         servo_states[CANOPEN_NODE_RIGHT].tpdo_reconfigured = 1;
     } else {
@@ -598,20 +600,24 @@ int App_CANopen_Start(void)
     HAL_Delay(50);
 
     /* 3. 配置为立即速度模式 (-3) 并使能 */
+#if CANOPEN_SINGLE_NODE_TEST != 2
     if (App_Servo_SetMode(CANOPEN_NODE_LEFT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
         printf("[CAN] LEFT set mode FAIL\r\n");
     }
-#if !CANOPEN_SINGLE_NODE_TEST
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     if (App_Servo_SetMode(CANOPEN_NODE_RIGHT, OP_MODE_IMMEDIATE_VELOCITY) != 0) {
         printf("[CAN] RIGHT set mode FAIL\r\n");
     }
 #endif
     HAL_Delay(50);
 
+#if CANOPEN_SINGLE_NODE_TEST != 2
     if (App_Servo_Enable(CANOPEN_NODE_LEFT) != 0) {
         printf("[CAN] LEFT enable FAIL\r\n");
     }
-#if !CANOPEN_SINGLE_NODE_TEST
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     if (App_Servo_Enable(CANOPEN_NODE_RIGHT) != 0) {
         printf("[CAN] RIGHT enable FAIL\r\n");
     }
@@ -621,16 +627,24 @@ int App_CANopen_Start(void)
     /* 诊断: 读取状态字确认驱动器进入 Operation Enabled (0x0037) */
     HAL_Delay(20);
     uint16_t sw = 0;
+#if CANOPEN_SINGLE_NODE_TEST != 2
     App_Servo_GetStatusword(CANOPEN_NODE_LEFT, &sw);
-    printf("[CAN] LEFT statusword=0x%04X (expect 0x0037=OpEnabled)\r\n", sw);
+    printf("[CAN] LEFT  statusword=0x%04X (expect 0x0037=OpEnabled)\r\n", sw);
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
+    App_Servo_GetStatusword(CANOPEN_NODE_RIGHT, &sw);
+    printf("[CAN] RIGHT statusword=0x%04X (expect 0x0037=OpEnabled)\r\n", sw);
+#endif
 
     return 0;
 }
 
 void App_CANopen_Stop(void)
 {
+#if CANOPEN_SINGLE_NODE_TEST != 2
     App_Servo_Disable(CANOPEN_NODE_LEFT);
-#if !CANOPEN_SINGLE_NODE_TEST
+#endif
+#if CANOPEN_SINGLE_NODE_TEST != 1
     App_Servo_Disable(CANOPEN_NODE_RIGHT);
 #endif
 }

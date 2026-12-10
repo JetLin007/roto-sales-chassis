@@ -21,11 +21,14 @@
 #define CANOPEN_NODE_RIGHT       2
 #endif
 
-/* 单节点测试模式: 只操作左节点 (ID=1), 跳过右节点
- * 调试时设为 1, 双电机运行时设为 0
+/* 单节点测试模式:
+ *   0 = 双电机 (左右都操作)
+ *   1 = 只测左节点 (ID=1), 跳过右节点
+ *   2 = 只测右节点 (ID=2), 跳过左节点
+ * 调试单台电机时设为对应节点号, 双电机运行时设为 0
  */
 #ifndef CANOPEN_SINGLE_NODE_TEST
-#define CANOPEN_SINGLE_NODE_TEST  1
+#define CANOPEN_SINGLE_NODE_TEST  0
 #endif
 
 /* ======================== 电机参数 ======================== */
