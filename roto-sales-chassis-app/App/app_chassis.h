@@ -31,6 +31,16 @@
 /* 控制周期 (ms) */
 #define CHASSIS_CTRL_PERIOD_MS    10
 
+/* 过零死区保护: 目标速度低于此值时钳位到 0, 防止 0 附近抖动导致频繁换向 */
+#ifndef CHASSIS_ZERO_DEADZONE_MPS
+#define CHASSIS_ZERO_DEADZONE_MPS   0.02f   /* 线速度死区 (m/s), 约 5.7 rpm */
+#endif
+#ifndef CHASSIS_ZERO_DEADZONE_RPS
+#define CHASSIS_ZERO_DEADZONE_RPS   0.05f   /* 角速度死区 (rad/s) */
+#endif
+/* 死区稳定判定周期数 (去抖, 避免边界反复锁定-解锁) */
+#define CHASSIS_DEADZONE_STABLE_CNT  3
+
 /* ======================== 初始化与控制 ======================== */
 /* 初始化底盘 (PID 参数清零等, 不启动 CANopen) */
 void App_Chassis_Init(void);

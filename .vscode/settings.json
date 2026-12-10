@@ -6,5 +6,6 @@
     "cmake.buildDirectory": "${workspaceFolder}/build",
     "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
     "cmake.cmakePath": "E:/Program Files/CMake/bin/cmake.exe",
-    "git.path": "E:/Program Files/Git/cmd/git.exe"
+    "git.path": "E:/Program Files/Git/cmd/git.exe",
+    "python.languageServer": "None"
 }

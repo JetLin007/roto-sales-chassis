@@ -1,6 +1,7 @@
 #include "port_uart.h"
 #include "main.h" // 包含 huart3 等底层句柄
 #include "app_ymodem.h"
+#include "app_uart_cmd.h"
 #include <stdio.h>
 
 extern UART_HandleTypeDef huart3;
@@ -98,6 +99,10 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
             Port_UART_RxHandler(rx_byte);
         }
     }
+    else if (huart->Instance == USART1) {
+        /* 调试串口指令接收: 字节入队并重新装载 RX 中断 */
+        App_UartCmd_OnRxCplt();
+    }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
@@ -110,6 +115,10 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
                 g_rx_rearm_fail_count++;
             }
         }
+    }
+    else if (huart->Instance == USART1) {
+        /* 调试串口出错后重新装载, 避免永久失收 */
+        App_UartCmd_OnError();
     }
 }
 

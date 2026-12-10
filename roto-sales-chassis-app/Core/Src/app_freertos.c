@@ -29,9 +29,11 @@
 #include "app_ota_download.h"
 #include "app_ymodem.h"
 #include "app_modbus.h"
+#include "app_modbus_rtu.h"
 #include "port_uart.h"
 #include "app_canopen.h"
 #include "app_chassis.h"
+#include "app_uart_cmd.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -124,7 +126,10 @@ void StartDefaultTask(void const * argument)
 
   /* 1. 初始状态下，只开启 Modbus 的 DMA 接收，绝对不要开单字节中断 */
   App_Modbus_Start();
-  
+
+  /* 启动 USART1 调试串口指令接收 (独立于 Modbus/RS485) */
+  App_UartCmd_Init();
+
   printf("[APP] Modbus DMA started.\r\n");
   osDelay(1000); 
   printf("[APP] System Ready. Modbus RTU is running.\r\n");
@@ -133,7 +138,10 @@ void StartDefaultTask(void const * argument)
 
   for(;;)
   {
-    if (g_is_ota_mode == 0) 
+    /* 解析调试串口 (USART1) 收到的文本指令 */
+    App_UartCmd_Process();
+
+    if (g_is_ota_mode == 0)
     {
         /* ================== 默认状态：Modbus 模式 ================== */
         uint8_t modbus_rx_buf[256];
@@ -170,7 +178,8 @@ void StartDefaultTask(void const * argument)
                 } 
                 else 
                 {
-                    // 处理普通 Modbus 控制指令
+                    /* 普通 Modbus RTU 指令: 解析寄存器读写并应答 (电机控制) */
+                    App_ModbusRTU_HandleFrame(modbus_rx_buf, rx_len);
                 }
             }
         }

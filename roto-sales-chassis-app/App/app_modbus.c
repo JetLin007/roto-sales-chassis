@@ -80,8 +80,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
         if (Size > 0 && Size <= MODBUS_RX_BUF_SIZE)
         {
-            printf("[DBG] IDLE RX: Size=%d, buf[0]=0x%02X, buf[1]=0x%02X\r\n",
-                   Size, rx_dma_buf[0], rx_dma_buf[1]);
+            /* 不在中断上下文 printf, 避免拖慢 Modbus 应答 / 抢占 USART1 */
             frame_length = Size;
             frame_received = 1;
         }

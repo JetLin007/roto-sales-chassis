@@ -133,6 +133,7 @@ target_link_options(${CMAKE_PROJECT_NAME}.elf PRIVATE
     -Wl,-Map=${CMAKE_PROJECT_NAME}.map
     -specs=nosys.specs
     -specs=nano.specs
+    -u _printf_float      # 启用 newlib-nano 的浮点 printf (%f), 否则打印为空
     -lm
 )
 

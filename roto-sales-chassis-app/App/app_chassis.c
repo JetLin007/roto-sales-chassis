@@ -174,6 +174,83 @@ void App_Chassis_ControlLoop(void)
                                     chassis.target_angular,
                                     CHASSIS_MAX_ALPHA_RPS2, dt);
 
+    /* 1.5 过零死区保护:
+     *   (a) 方向翻转边沿: 规划速度从非死区进入死区时, 清一次 PID 积分
+     *       (事件驱动, 非每周期清零, 避免丢失保持记忆)
+     *   (b) 零速锁定: target 与 profiled 都在死区内且稳定 N 周期后钳位为 0,
+     *       直到 target 离开死区才解锁 (滞回, 防止边界反复锁定-解锁振荡)
+     */
+    {
+        static int8_t prev_dir_lin = 0;   /* 上周期方向: +1 / -1 / 0 */
+        static int8_t prev_dir_ang = 0;
+        static uint8_t stable_lin = 0;
+        static uint8_t stable_ang = 0;
+        static uint8_t locked_lin = 0;    /* 零速锁定标志 */
+        static uint8_t locked_ang = 0;
+
+        const float dz_lin = CHASSIS_ZERO_DEADZONE_MPS;
+        const float dz_ang = CHASSIS_ZERO_DEADZONE_RPS;
+        const uint8_t stable_n = CHASSIS_DEADZONE_STABLE_CNT;
+
+        /* ---- 线速度通道 ---- */
+        int8_t cur_lin = (chassis.profiled_linear >  dz_lin) ? 1 :
+                         (chassis.profiled_linear < -dz_lin) ? -1 : 0;
+        if (cur_lin == 0 && prev_dir_lin != 0) {
+            PID_Reset(&pid_left);
+            PID_Reset(&pid_right);
+        }
+        prev_dir_lin = cur_lin;
+
+        if (locked_lin) {
+            if (fabsf(chassis.target_linear) > dz_lin) {
+                locked_lin = 0;  /* target 离开死区 -> 解锁 */
+                stable_lin = 0;
+            } else {
+                chassis.profiled_linear = 0.0f;  /* 保持零速 */
+            }
+        } else if (fabsf(chassis.profiled_linear) < dz_lin &&
+                   fabsf(chassis.target_linear)   < dz_lin) {
+            if (stable_lin < stable_n) stable_lin++;
+            if (stable_lin >= stable_n) {
+                chassis.profiled_linear = 0.0f;
+                locked_lin = 1;
+                PID_Reset(&pid_left);
+                PID_Reset(&pid_right);
+            }
+        } else {
+            stable_lin = 0;
+        }
+
+        /* ---- 角速度通道 (同理) ---- */
+        int8_t cur_ang = (chassis.profiled_angular >  dz_ang) ? 1 :
+                         (chassis.profiled_angular < -dz_ang) ? -1 : 0;
+        if (cur_ang == 0 && prev_dir_ang != 0) {
+            PID_Reset(&pid_left);
+            PID_Reset(&pid_right);
+        }
+        prev_dir_ang = cur_ang;
+
+        if (locked_ang) {
+            if (fabsf(chassis.target_angular) > dz_ang) {
+                locked_ang = 0;
+                stable_ang = 0;
+            } else {
+                chassis.profiled_angular = 0.0f;
+            }
+        } else if (fabsf(chassis.profiled_angular) < dz_ang &&
+                   fabsf(chassis.target_angular)   < dz_ang) {
+            if (stable_ang < stable_n) stable_ang++;
+            if (stable_ang >= stable_n) {
+                chassis.profiled_angular = 0.0f;
+                locked_ang = 1;
+                PID_Reset(&pid_left);
+                PID_Reset(&pid_right);
+            }
+        } else {
+            stable_ang = 0;
+        }
+    }
+
     /* 2. 差速运动学: (v, w) -> 左右轮线速度 -> rpm */
     float v  = chassis.profiled_linear;
     float w  = chassis.profiled_angular;
