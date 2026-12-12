@@ -8,10 +8,18 @@
 #include "app_modbus.h"
 #include "app_chassis.h"
 #include "app_canopen.h"
+#if DAYAN_DRIVER_ENABLED
+#include "app_dayan_can.h"     /* 抱闸手动测试通道 (仅大研构建) */
+#endif
 #include "main.h"
 #include <string.h>
 
 extern UART_HandleTypeDef huart3;
+
+#if DAYAN_DRIVER_ENABLED
+/* 0x0007 抱闸测试寄存器最近写入值 (供读回显, 确认指令被接收). */
+static volatile uint16_t g_mb_brake_last = MB_BRAKE_AUTO;
+#endif
 
 /* ======================== CRC16 (Modbus) ======================== */
 static uint16_t crc16_modbus(const uint8_t *data, uint16_t len)
@@ -62,6 +70,10 @@ static uint16_t mb_reg_read(uint16_t addr)
             App_Servo_GetStatusword(CANOPEN_NODE_RIGHT, &sw);
             return sw;
         }
+#if DAYAN_DRIVER_ENABLED
+        case MB_REG_BRAKE_CMD:
+            return g_mb_brake_last;   /* 回显最近写入的抱闸测试指令 */
+#endif
         default:
             return 0;
     }
@@ -92,6 +104,18 @@ static int mb_reg_write(uint16_t addr, uint16_t value)
             /* MB_CTRL_APPLY: 目标寄存器已在写入时即时生效, 此处无需额外动作 */
             return 0;
         }
+#if DAYAN_DRIVER_ENABLED
+        case MB_REG_BRAKE_CMD: {
+            /* 抱闸手动测试通道: 0=合闸, 1=松闸, 2=恢复自动管理. 直接下发 CAN 帧. */
+            if (value == MB_BRAKE_AUTO) {
+                App_Dayan_BrakeAuto();
+            } else {
+                App_Dayan_BrakeTest(value != 0);
+            }
+            g_mb_brake_last = value;
+            return 0;
+        }
+#endif
         default:
             return -1;
     }

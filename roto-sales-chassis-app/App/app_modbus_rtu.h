@@ -23,11 +23,23 @@
 #define MB_REG_LEFT_STATUSWORD    0x0005  /* uint16, 左电机状态字 (CiA402) */
 #define MB_REG_RIGHT_STATUSWORD   0x0006  /* uint16, 右电机状态字 (CiA402) */
 
-#define MB_REG_COUNT              7       /* 寄存器总数 */
+#if DAYAN_DRIVER_ENABLED
+/* 抱闸测试通道 (仅大研构建): 写 0=合闸, 1=松闸, 2=恢复自动管理.
+ * 写入直接下发 CAN 抱闸帧 (绕过控制环自动管理), 用于硬件验证; 读回显最近写入值. */
+#define MB_REG_BRAKE_CMD          0x0007
+#define MB_REG_COUNT              8
+#else
+#define MB_REG_COUNT              7       /* Kinco 构建不暴露抱闸寄存器 */
+#endif
 
 /* 控制命令值 */
 #define MB_CTRL_APPLY   1
 #define MB_CTRL_STOP    2
+
+/* 抱闸测试寄存器值 (MB_REG_BRAKE_CMD) */
+#define MB_BRAKE_LOCK     0
+#define MB_BRAKE_RELEASE  1
+#define MB_BRAKE_AUTO     2
 
 /*
  * 处理一帧 Modbus RTU 请求: 校验 CRC -> 解析功能码 -> 读写寄存器 -> 发送应答.

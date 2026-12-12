@@ -20,6 +20,7 @@ modbus_ctrl.py - 通过 Modbus RTU (RS485 / USART3) 控制底盘电机
   0x0004  实际角速度 x100 (rad/s)      R
   0x0005  左电机状态字 (CiA402)        R
   0x0006  右电机状态字 (CiA402)        R
+  0x0007  抱闸测试 (0=合闸,1=松闸,2=自动)  R/W  (仅大研固件, 硬件验证用)
 
 从机地址 0x01, 波特率 115200 8N1.
 
@@ -27,6 +28,7 @@ modbus_ctrl.py - 通过 Modbus RTU (RS485 / USART3) 控制底盘电机
 status / s	读全部状态	status
 set <线速度> [角速度]	设目标速度，角速度默认 0	set 0.5 0、set -0.3、set 0 1.0
 stop	急停	stop
+brake <动作>	抱闸测试: release=松闸 / lock=合闸 / auto=恢复自动	brake release、brake lock、brake auto
 get <addr>	读单个寄存器（支持 0x 前缀）	get 0x0005
 help / h / ?	显示帮助	help
 quit / q / exit	退出	q（或 Ctrl+C / Ctrl+Z）
@@ -166,8 +168,12 @@ REG_ACTUAL_LINEAR = 0x0003
 REG_ACTUAL_ANGULAR = 0x0004
 REG_LEFT_STATUSWORD = 0x0005
 REG_RIGHT_STATUSWORD = 0x0006
+REG_BRAKE_CMD = 0x0007       # 抱闸测试 (仅大研固件): 0=合闸 1=松闸 2=恢复自动
 
 CTRL_STOP = 2
+BRAKE_LOCK = 0
+BRAKE_RELEASE = 1
+BRAKE_AUTO = 2
 
 
 # ======================== 命令实现 ========================
@@ -180,6 +186,14 @@ def cmd_status(c):
     print(f"  实际角速度 : {u16_to_i16(vals[4]) / 100:+.3f} rad/s (reg 0x{REG_ACTUAL_ANGULAR:04X}={vals[4]})")
     print(f"  左电机状态字: 0x{vals[5]:04X}  (bit2=Operation Enabled)")
     print(f"  右电机状态字: 0x{vals[6]:04X}")
+    # 抱闸状态 (仅大研固件有 0x0007, Kinco 读此寄存器会异常 -> 跳过)
+    try:
+        bv = c.read_holding(REG_BRAKE_CMD, 1)[0]
+        bname = {BRAKE_LOCK: "LOCK 合闸(手动)", BRAKE_RELEASE: "RELEASE 松闸(手动)",
+                 BRAKE_AUTO: "AUTO 自动管理"}.get(bv, f"0x{bv:04X}")
+        print(f"  抱闸       : {bname}  (reg 0x{REG_BRAKE_CMD:04X}={bv})")
+    except RuntimeError:
+        pass
     print("========================================\n")
 
 
@@ -208,6 +222,27 @@ def cmd_get(c, addr):
     print(f"reg 0x{addr:04X} = 0x{v:04X}  (unsigned={v}, signed={u16_to_i16(v)})")
 
 
+def cmd_brake(c, action):
+    """抱闸测试: action = release(松闸) / lock(合闸) / auto(恢复自动管理).
+    直接写 0x0007, 固件下发 CAN 抱闸帧, 用于硬件验证; 进入手动模式后控制环不再自动管理."""
+    mapping = {"release": BRAKE_RELEASE, "lock": BRAKE_LOCK, "auto": BRAKE_AUTO,
+               "1": BRAKE_RELEASE, "0": BRAKE_LOCK, "2": BRAKE_AUTO}
+    val = mapping.get(str(action).lower())
+    if val is None:
+        print(f"[!] 未知抱闸动作: {action}  (可用: release / lock / auto)")
+        return
+    c.write_single(REG_BRAKE_CMD, val)
+    time.sleep(0.05)
+    echo = c.read_holding(REG_BRAKE_CMD, 1)[0]
+    name = {BRAKE_LOCK: "LOCK 合闸(电机锁死)", BRAKE_RELEASE: "RELEASE 松闸(电机可转)",
+            BRAKE_AUTO: "AUTO 恢复自动管理"}.get(echo, f"0x{echo:04X}")
+    print(f"[OK] 抱闸指令已下发: reg 0x{REG_BRAKE_CMD:04X}={echo} -> {name}")
+    if echo == BRAKE_AUTO:
+        print("     已恢复控制环自动管理 (使能松闸 / 急停合闸).")
+    else:
+        print("     当前为手动测试模式, 控制环不再自动管理抱闸. 验证完成后发送 'brake auto' 恢复.")
+
+
 # ======================== 打开串口 ========================
 def open_client(port, baud, slave):
     try:
@@ -229,6 +264,8 @@ def run_once(args):
             cmd_stop(c)
         elif args.cmd == "get":
             cmd_get(c, args.addr)
+        elif args.cmd == "brake":
+            cmd_brake(c, args.action)
     except RuntimeError as e:
         sys.stderr.write(f"[!] Modbus 通信失败: {e}\n")
         sys.exit(2)
@@ -243,6 +280,7 @@ HELP_TEXT = """\
   set <线速度> [角速度]   设置目标速度 (m/s, rad/s), 角速度默认 0
                           例: set 0.5 0    set -0.3    set 0 1.0
   stop                    急停
+  brake <动作>            抱闸测试: release=松闸 / lock=合闸 / auto=恢复自动 (仅大研固件)
   get <addr>              读单个寄存器 (支持 0x 前缀), 例: get 0x0005
   help / h / ?            显示本帮助
   quit / q / exit         退出 (或 Ctrl+C / Ctrl+Z)
@@ -292,6 +330,11 @@ def interactive_loop(port, baud, slave):
                 cmd_set(c, linear, angular)
             elif cmd == "stop":
                 cmd_stop(c)
+            elif cmd == "brake":
+                if len(parts) < 2:
+                    print("用法: brake <release|lock|auto>  例: brake release")
+                    continue
+                cmd_brake(c, parts[1])
             elif cmd == "get":
                 if len(parts) < 2:
                     print("用法: get <addr>  例: get 0x0005")
@@ -332,6 +375,9 @@ def main():
 
     gp = sub.add_parser("get", help="读单个寄存器 (单次执行)")
     gp.add_argument("addr", type=lambda x: int(x, 0), help="寄存器地址, 如 0x0005")
+
+    bp = sub.add_parser("brake", help="抱闸测试: release=松闸 / lock=合闸 / auto=恢复自动 (仅大研固件)")
+    bp.add_argument("action", help="release | lock | auto")
 
     args = p.parse_args()
 

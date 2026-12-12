@@ -152,6 +152,10 @@ void App_Chassis_EmergencyStop(void)
 #if CANOPEN_SINGLE_NODE_TEST != 1
     App_Servo_SetVelocity(CANOPEN_NODE_RIGHT, 0);
 #endif
+#if DAYAN_DRIVER_ENABLED
+    extern void App_Dayan_BrakeLock(void);
+    App_Dayan_BrakeLock();   /* 急停锁死抱闸 (安全); 不禁用电机, 后续 set 自动松闸恢复 */
+#endif
 }
 
 void App_Chassis_GetStatus(float *target_linear, float *target_angular,
@@ -307,6 +311,13 @@ void App_Chassis_ControlLoop(void)
     /* 目标=0 (死区锁定后) 时强制下发 0, 保证停止指令一定生效 (旁路/非旁路都生效). */
     if (left_target_rpm  == 0) { cmd_left  = 0; PID_Reset(&pid_left);  }
     if (right_target_rpm == 0) { cmd_right = 0; PID_Reset(&pid_right); }
+    /* 抱闸未就绪 (释放中/锁死且有运动指令) 时强制零速, 防止带抱闸运动磨损/过流.
+     * 非阻塞: 用 HAL_GetTick 计时 DAYAN_BRAKE_RELEASE_DELAY_MS, 就绪后自动放行. */
+    extern int App_Dayan_BrakeNotReady(int32_t, int32_t);
+    if (App_Dayan_BrakeNotReady(cmd_left, cmd_right)) {
+        cmd_left = 0; cmd_right = 0;
+        PID_Reset(&pid_left); PID_Reset(&pid_right);
+    }
 #endif
 
     /* 5. 下发给伺服驱动器 */

@@ -15,10 +15,36 @@
 #if DAYAN_DRIVER_ENABLED
 #include "main.h"
 #include "fdcan.h"
+#include "cmsis_os.h"
 #include <stdio.h>
 #include <string.h>
 
 extern FDCAN_HandleTypeDef hfdcan1;
+
+/* ======================== CAN 总线互斥锁 ========================
+ * rx_done / rx_func / rx_data 是单槽应答缓存, 被多个任务并发访问:
+ *   chassisTask (高优先级) 控制环每 10ms 读写速度/状态;
+ *   defaultTask (Modbus)   运行时手动下发抱闸测试.
+ * 若无互斥, 高优先级任务会抢占并清零 rx_done / 消费对方应答, 导致请求-应答错配
+ * (现象: 启动时控制环未跑故正常, 运行中手动抱闸 "no ACK" 但日志仍打印成功).
+ * FreeRTOS 互斥锁自带优先级继承, 避免优先级反转. */
+static osMutexId can_bus_mutex = NULL;
+osMutexDef(can_bus_mutex);
+static void can_bus_lock(void)
+{
+    if (can_bus_mutex == NULL) {
+        can_bus_mutex = osMutexCreate(osMutex(can_bus_mutex));
+    }
+    if (can_bus_mutex != NULL) {
+        osMutexWait(can_bus_mutex, osWaitForever);
+    }
+}
+static void can_bus_unlock(void)
+{
+    if (can_bus_mutex != NULL) {
+        osMutexRelease(can_bus_mutex);
+    }
+}
 
 /* ======================== 内部状态 ======================== */
 static volatile uint8_t  can_ready = 0;
@@ -295,27 +321,92 @@ static int can_wait_resp(uint8_t node, uint8_t expect_func, uint32_t timeout_ms)
     return -1;   /* 超时 */
 }
 
-/* 写单寄存器 (0x1A) 并等 0x1B 应答 */
+/* 同步等待应答: 接受 f1 或 f2 任一功能码 (写 0x1A 的应答实测可能是 0x1B 或 0x1C,
+ * 两者都是成功应答; 只等 0x1B 会把 0x1C 应答丢弃, 导致写寄存器 "no ACK" 误报). */
+static int can_wait_resp_any(uint8_t node, uint8_t f1, uint8_t f2, uint32_t timeout_ms)
+{
+    uint32_t expect_id = DAYAN_CAN_ID_RESP(node);
+    uint32_t t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < timeout_ms) {
+        if (rx_done) {
+            rx_done = 0;
+            if (rx_node == expect_id && (rx_func == f1 || rx_func == f2)) return 0;
+        }
+    }
+    return -1;   /* 超时 */
+}
+
+/* 写单寄存器 (0x1A) 并等应答 (接受 0x1B 或 0x1C, 见 can_wait_resp_any 注释).
+ * 持 can_bus_mutex 串行化, 防止与控制环任务的请求-应答错配. */
 static int reg_write16(uint8_t node, uint8_t reg, uint16_t val)
 {
     uint8_t f[8];
     build_write(DAYAN_CAN_GROUP, reg, val, f);
+    can_bus_lock();
     rx_done = 0;
-    if (can_send(DAYAN_CAN_ID_REQ(node), f) != 0) return -1;
-    return can_wait_resp(node, FC_WRITE_ACK, 50);
+    int rc = (can_send(DAYAN_CAN_ID_REQ(node), f) != 0) ? -1
+             : can_wait_resp_any(node, FC_WRITE_ACK, FC_WRITE_ACK2, 50);
+    can_bus_unlock();
+    return rc;
 }
 
-/* 读单寄存器 (0x2A), 等 0x2B 应答, 返回 reg1 的值 (Byte3|Byte4) */
+/* 读单寄存器 (0x2A), 等 0x2B 应答, 返回 reg1 的值 (Byte3|Byte4). 持总线锁. */
 static int reg_read16(uint8_t node, uint8_t reg, uint16_t *out_val)
 {
     uint8_t f[8];
     build_read(DAYAN_CAN_GROUP, reg, f);
+    can_bus_lock();
     rx_done = 0;
-    if (can_send(DAYAN_CAN_ID_REQ(node), f) != 0) return -1;
-    if (can_wait_resp(node, FC_READ_ACK, 50) != 0) return -1;
-    if (rx_len < 5) return -1;
-    *out_val = (uint16_t)((rx_data[3] << 8) | rx_data[4]);
-    return 0;
+    int rc = -1;
+    if (can_send(DAYAN_CAN_ID_REQ(node), f) == 0) {
+        if (can_wait_resp(node, FC_READ_ACK, 50) == 0 && rx_len >= 5) {
+            *out_val = (uint16_t)((rx_data[3] << 8) | rx_data[4]);
+            rc = 0;
+        }
+    }
+    can_bus_unlock();
+    return rc;
+}
+
+/* ======================== 抱闸/使能状态机 (厂家确认: 抱闸由使能自动管理) ========================
+ * 大研 IDS850PRO 无独立抱闸寄存器: 使能(0x00=1)内部自动松闸, 失能(0x00=0)内部自动抱闸.
+ * 状态 (左右共用, 底盘两电机同步):
+ *   LOCKED    = 失能 (电机停止, 内部抱闸锁死; 上电默认, 安全)
+ *   RELEASING = 已使能(松闸), 计时 DAYAN_BRAKE_RELEASE_DELAY_MS 等机械释放
+ *   RELEASED  = 已就绪, 可运动
+ * 触发:
+ *   Enable  : 使能(松闸) -> 阻塞等 200ms -> 置 RELEASED
+ *   Disable : 降速 -> 失能(抱闸) -> 置 LOCKED
+ *   BrakeLock(急停): 失能(抱闸) -> 置 LOCKED; 后续非零 cmd 自动使能恢复
+ *   BrakeNotReady(控制环): 非零指令 + LOCKED -> 自动使能(松闸) + 计时; 未就绪强制零速
+ *   manual=1: 手动测试模式, 控制环不自动管理使能 (测试指令不被覆盖) */
+enum { BRAKE_RELEASED = 0, BRAKE_RELEASING = 1, BRAKE_LOCKED = 2 };
+static volatile uint8_t  dayan_brake_state = BRAKE_LOCKED;  /* 上电默认失能(抱闸) */
+static volatile uint32_t dayan_brake_release_t0 = 0;
+static volatile uint8_t  dayan_brake_manual = 0;  /* 1=手动测试模式: 控制环不自动管理使能 */
+
+/* 抱闸动作 = 电机使能/失能 (厂家确认):
+ *   release=1 -> 写 0x00=1 使能 (驱动器内部自动松闸)
+ *   release=0 -> 写 0x00=0 失能 (驱动器内部自动抱闸)
+ * reg_write16 已持总线锁并等应答; 打印逐节点结果作为证据 (启动/急停/手动测试均可见). */
+static int dayan_brake_set(uint8_t node_id, uint8_t release)
+{
+    int rc = reg_write16(node_id, REG_START_STOP, release ? DY_BRAKE_RELEASE : DY_BRAKE_LOCK);
+    printf("[CAN] node %u %s (brake %s) %s\r\n", (unsigned)node_id,
+           release ? "ENABLE" : "DISABLE", release ? "release" : "lock",
+           (rc == 0) ? "ACK" : "FAIL(no ACK)");
+    return rc;
+}
+
+/* 对所有在线节点下发抱闸 (单节点测试只发存在的节点, 避免对空节点 50ms 超时). */
+static void dayan_brake_set_all(uint8_t release)
+{
+#if (DAYAN_SINGLE_NODE_TEST != 2)
+    dayan_brake_set(DAYAN_NODE_LEFT, release);
+#endif
+#if (DAYAN_SINGLE_NODE_TEST != 1)
+    dayan_brake_set(DAYAN_NODE_RIGHT, release);
+#endif
 }
 
 /* ======================== 心跳 (自动报告 0x88) 解析 ========================
@@ -397,19 +488,34 @@ int App_Servo_SetMode(uint8_t node_id, int8_t mode)
 int App_Servo_Enable(uint8_t node_id)
 {
     /* 先切 PC 控制 (寄存器 0x36 = 0x0002), 否则内部启停指令无效
-     * (应用说明 5.4: "切换为 PC 控制, 表示由内部指令控制电机启停") */
+     * (应用说明: "切换为 PC 控制, 表示由内部指令控制电机启停") */
     if (reg_write16(node_id, REG_CTRL_SOURCE, DY_CTRL_PC) != 0) return -1;
     if (App_Servo_SetMode(node_id, 0) != 0) return -1;
-    /* 速度加减速时间 (0x0A): 高8=加速, 低8=减速, 单位 100ms (应用说明 5.5 实例) */
+    /* 速度加减速时间 (0x0A): 高8=加速, 低8=减速, 单位 100ms */
     uint16_t profile = (uint16_t)(((uint16_t)DAYAN_ACCEL_100MS << 8) |
                                   (uint16_t)(DAYAN_DECEL_100MS & 0x00FF));
     if (reg_write16(node_id, REG_VEL_PROFILE, profile) != 0) return -1;
-    return reg_write16(node_id, REG_START_STOP, 0x0001);   /* 启动 */
+
+    /* 使能 = 松闸 + 起动 (厂家确认: 抱闸由使能内部自动管理, 不再下发抱闸专用帧).
+     * dayan_brake_set 内部打印逐节点 ACK; 两节点共用一次释放延时 (状态机),
+     * 等机械释放后再允许运动, 避免带抱闸起动过流/堵转/磨损. */
+    dayan_brake_set(node_id, 1);
+    if (dayan_brake_state != BRAKE_RELEASED) {
+        printf("[CAN] brake releasing, wait %ums...\r\n", DAYAN_BRAKE_RELEASE_DELAY_MS);
+        HAL_Delay(DAYAN_BRAKE_RELEASE_DELAY_MS);
+        dayan_brake_state = BRAKE_RELEASED;
+    }
+    return 0;
 }
 
 int App_Servo_Disable(uint8_t node_id)
 {
-    return reg_write16(node_id, REG_START_STOP, 0x0000);   /* 停止 */
+    /* 先把速度降到 0 (走驱动器加减速曲线), 再失能 -> 内部自动抱闸, 减少带速抱闸磨损. */
+    App_Servo_SetVelocity(node_id, 0);
+    HAL_Delay(DAYAN_BRAKE_ENGAGE_DELAY_MS);
+    dayan_brake_set(node_id, 0);          /* 失能 = 抱闸 */
+    dayan_brake_state = BRAKE_LOCKED;
+    return 0;
 }
 
 int App_Servo_SetVelocity(uint8_t node_id, int32_t rpm)
@@ -652,6 +758,75 @@ void App_Dayan_ToggleBypassPID(void)
     dayan_bypass_pid = dayan_bypass_pid ? 0 : 1;
     printf("[CAN] toggle: bypass_pid=%d (%s)\r\n", (int)dayan_bypass_pid,
            dayan_bypass_pid ? "ON: cmd=target (use motor inner loop)" : "OFF: chassis PID outer loop");
+}
+
+/* ======================== 抱闸运行时接口 (app_chassis 调用) ========================
+ * 急停: 失能电机 -> 内部自动抱闸 (厂家确认: 无独立抱闸寄存器, 抱闸随使能管理).
+ * 后续收到非零运动指令时, 控制环自动使能松闸恢复. */
+void App_Dayan_BrakeLock(void)
+{
+    if (dayan_brake_state == BRAKE_LOCKED) return;  /* 已失能/抱闸, 不重复发帧 */
+    dayan_brake_set_all(0);                          /* 失能 = 抱闸 */
+    dayan_brake_state = BRAKE_LOCKED;
+    printf("[CAN] BRAKE LOCKED (e-stop: disabled)\r\n");
+}
+
+/* 控制环每 10ms 调用: 返回 1=抱闸未就绪 (释放中/锁死且有运动指令), 调用方须把左右
+ * cmd 强制 0; 返回 0=已释放就绪, 可正常下发运动. 非阻塞 (用 HAL_GetTick 计时). */
+int App_Dayan_BrakeNotReady(int32_t left_cmd, int32_t right_cmd)
+{
+    if (dayan_brake_manual) return 0;   /* 手动测试模式: 控制环不自动管理使能, 直接放行 */
+    if (dayan_brake_state == BRAKE_RELEASED) return 0;          /* 已就绪 */
+
+    if (left_cmd == 0 && right_cmd == 0) {
+        /* 无运动指令: 释放中继续计时仍不允许运动; 锁死则 cmd 本就为 0 无需强制 */
+        return (dayan_brake_state == BRAKE_RELEASING) ? 1 : 0;
+    }
+
+    /* 有非零运动指令 -> 需使能松闸 */
+    if (dayan_brake_state == BRAKE_LOCKED) {
+        dayan_brake_set_all(1);
+        dayan_brake_release_t0 = HAL_GetTick();
+        dayan_brake_state = BRAKE_RELEASING;
+        printf("[CAN] BRAKE releasing (motion cmd), hold %ums...\r\n", DAYAN_BRAKE_RELEASE_DELAY_MS);
+        return 1;
+    }
+    /* BRAKE_RELEASING: 计时到则就绪 */
+    if ((HAL_GetTick() - dayan_brake_release_t0) >= DAYAN_BRAKE_RELEASE_DELAY_MS) {
+        dayan_brake_state = BRAKE_RELEASED;
+        printf("[CAN] BRAKE released, motion allowed\r\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* ======================== 抱闸手动测试通道 (Modbus 0x0007) ========================
+ * 通过使能/失能直接控制抱闸 (厂家确认: 抱闸由使能内部自动管理), 绕过控制环,
+ * 用于硬件验证抱闸是否真的动作. release=使能(松闸), lock=失能(抱闸).
+ * 进入手动模式后, 控制环不再自动使能/失能 (BrakeNotReady 恒返回 0);
+ * 调 BrakeAuto() 重新使能并恢复自动管理. */
+void App_Dayan_BrakeTest(uint8_t release)
+{
+    dayan_brake_manual = 1;
+    dayan_brake_set_all(release ? 1 : 0);
+    dayan_brake_state = release ? BRAKE_RELEASED : BRAKE_LOCKED;
+    printf("[CAN] BRAKE TEST manual: %s\r\n", release ? "RELEASE" : "LOCK");
+}
+
+void App_Dayan_BrakeAuto(void)
+{
+    dayan_brake_manual = 0;
+    if (dayan_brake_state != BRAKE_RELEASED) {
+        dayan_brake_set_all(1);                    /* 重新使能 (松闸) */
+        dayan_brake_release_t0 = HAL_GetTick();
+        dayan_brake_state = BRAKE_RELEASING;       /* 走正常释放计时, 200ms 后就绪 */
+    }
+    printf("[CAN] BRAKE back to AUTO management\r\n");
+}
+
+int App_Dayan_BrakeIsManual(void)
+{
+    return dayan_brake_manual ? 1 : 0;
 }
 
 void App_Dayan_PrintDiag(void)

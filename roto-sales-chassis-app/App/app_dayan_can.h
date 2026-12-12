@@ -61,9 +61,14 @@
 #define DAYAN_SINGLE_NODE_TEST  0
 #endif
 
-/* chassis 调用方使用的宏名 (与 app_canopen.h 一致, 切换 include 时零改动) */
+/* chassis 调用方使用的宏名 (与 app_canopen.h 一致, 切换 include 时零改动).
+ * #ifndef 守卫: 同一编译单元若同时 include app_canopen.h 不产生重定义警告. */
+#ifndef CANOPEN_NODE_LEFT
 #define CANOPEN_NODE_LEFT      DAYAN_NODE_LEFT
+#endif
+#ifndef CANOPEN_NODE_RIGHT
 #define CANOPEN_NODE_RIGHT     DAYAN_NODE_RIGHT
+#endif
 
 /* ======================== CAN 仲裁 ID ========================
  *   请求   = 从机 ID
@@ -132,10 +137,30 @@ static inline int32_t dayan_reg_to_rpm(int16_t reg)
 #define DY_COMM_LOSS_STOP_ON     0x0007   /* 开启: CAN 断连自动停机 */
 #define DY_COMM_LOSS_STOP_OFF    0x0000   /* 关闭 */
 
+/* ======================== 抱闸控制 (厂家确认: 由使能/失能自动管理) ========================
+ * 大研 IDS850PRO 无独立抱闸寄存器 (协议 V1.0 写参数列表无 0x26/0x5E/0x5F).
+ * 抱闸动作由电机使能/失能指令 (寄存器 0x00) 内部自动完成:
+ *   写 0x00 = 0x0001 (使能启动) -> 驱动器内部自动松闸 + 起动
+ *   写 0x00 = 0x0000 (失能停机) -> 驱动器内部自动停止 + 抱闸
+ * 因此 "松闸" = 使能, "合闸/抱闸" = 失能. 固件不再下发任何抱闸专用 CAN 帧. */
+#define DY_BRAKE_RELEASE        0x0001 /* 松闸 = 使能 (写 0x00=1) */
+#define DY_BRAKE_LOCK           0x0000 /* 抱闸 = 失能 (写 0x00=0) */
+
+/* 抱闸时序 (ms). 松闸必须等机械释放后才能运动, 否则带载起动过流/磨损.
+ * 虽然使能后驱动器内部管理抱闸, 软件侧仍保留释放延时作为机械保护. */
+#ifndef DAYAN_BRAKE_RELEASE_DELAY_MS
+#define DAYAN_BRAKE_RELEASE_DELAY_MS   200
+#endif
+/* 失能前先把速度降到 0 再失能, 减少带速抱闸磨损. */
+#ifndef DAYAN_BRAKE_ENGAGE_DELAY_MS
+#define DAYAN_BRAKE_ENGAGE_DELAY_MS    100
+#endif
+
 /* ======================== 功能码 ======================== */
 #define FC_WRITE             0x1A   /* 点对点写, 不保存 */
-#define FC_WRITE_ACK         0x1B
-#define FC_WRITE_ERR         0x1C
+#define FC_WRITE_ACK         0x1B   /* 写应答 (普通单寄存器) */
+#define FC_WRITE_ACK2        0x1C   /* 写应答 (部分寄存器写回 0x1C 而非 0x1B, 实测总线抓包确认, 非错误) */
+#define FC_WRITE_ERR         0x1C   /* (兼容旧名, 同 FC_WRITE_ACK2; 真正报警是 FC_ALARM=0xFF) */
 #define FC_READ              0x2A   /* 点对点读 */
 #define FC_READ_ACK          0x2B
 #define FC_READ_ERR          0x2C
@@ -202,5 +227,18 @@ int  App_Servo_GetStatusword(uint8_t node_id, uint16_t *status);
 int  App_Servo_Enable(uint8_t node_id);
 int  App_Servo_Disable(uint8_t node_id);
 int  App_Servo_SetMode(uint8_t node_id, int8_t mode);
+
+/* ======================== 大研运行时接口 (仅大研构建, app_chassis 在 #if 下调用) ======================== */
+void App_Dayan_BrakeLock(void);  /* 急停: 失能电机 -> 内部自动抱闸 (安全停机). 发速度 cmd 会自动使能恢复. */
+int  App_Dayan_BrakeNotReady(int32_t left_cmd, int32_t right_cmd);
+                                 /* 控制环调用: 1=松闸/使能中未就绪, 须把左右 cmd 强制 0; 0=就绪可运动.
+                                  * 检测到非零 cmd 且电机失能(抱闸)时自动使能(松闸)并计时 DAYAN_BRAKE_RELEASE_DELAY_MS. */
+
+/* 抱闸手动测试通道 (Modbus 0x0007 调用, 用于硬件验证抱闸是否动作):
+ *   BrakeTest(release): release!=0 -> 使能(松闸), ==0 -> 失能(抱闸). 进入手动模式, 控制环不再自动管理使能.
+ *   BrakeAuto(): 退出手动模式, 重新使能恢复控制环自动管理. */
+void App_Dayan_BrakeTest(uint8_t release);
+void App_Dayan_BrakeAuto(void);
+int  App_Dayan_BrakeIsManual(void);   /* 1=手动模式 */
 
 #endif /* __APP_DAYAN_CAN_H__ */
