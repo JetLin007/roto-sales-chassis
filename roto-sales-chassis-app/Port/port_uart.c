@@ -1,6 +1,7 @@
 #include "port_uart.h"
 #include "main.h" // 包含 huart3 等底层句柄
 #include "app_ymodem.h"
+#include "app_modbus.h"   // App_Modbus_Start: 非OTA模式出错后重载 DMA 接收
 #include "app_uart_cmd.h"
 #include <stdio.h>
 
@@ -14,6 +15,11 @@ static volatile uint32_t g_rx_rearm_fail_count;
 static volatile uint32_t g_last_uart_error;
 static volatile uint32_t g_last_rx_rearm_status;
 static volatile uint32_t g_rx_during_tx_count;
+
+/* Modbus (非OTA) 模式下 USART3 出错后的自动恢复统计 (ISR 写, 任务上下文读) */
+static volatile uint8_t  g_mb_err_pending = 0;
+static volatile uint32_t g_mb_last_err = 0;
+static volatile uint32_t g_mb_err_recover_cnt = 0;
 
 /* 初始化 RS485 */
 void Port_UART_RS485_Init(void) {
@@ -115,6 +121,20 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
                 g_rx_rearm_fail_count++;
             }
         }
+        else if (!g_is_ota_mode && huart->RxState == HAL_UART_STATE_READY) {
+            /* Modbus (非 OTA) 模式: USART3 一旦出错 (FE/ORE/NE, RS485 插拔/
+               上电噪声很常见), HAL 会中止本次 DMA 接收. 原代码只记错误码不重装,
+               导致 USART3 永久失聪 -> Python 发任何指令都超时无反应, 只能重启 MCU.
+               这里自动清错并重载 DMA-IDLE 接收; 置位标志交任务上下文打印
+               (不在 ISR 里 printf, 避免拖慢 Modbus 应答 / 抢占 USART1). */
+            __HAL_UART_CLEAR_OREFLAG(&huart3);
+            __HAL_UART_CLEAR_NEFLAG(&huart3);
+            __HAL_UART_CLEAR_FEFLAG(&huart3);
+            (void)App_Modbus_Start();
+            g_mb_err_recover_cnt++;
+            g_mb_last_err = huart->ErrorCode;
+            g_mb_err_pending = 1;
+        }
     }
     else if (huart->Instance == USART1) {
         /* 调试串口出错后重新装载, 避免永久失收 */
@@ -160,4 +180,14 @@ void Port_UART_GetTxDiagnostics(uint8_t *pb10_level, uint32_t *cr1) {
     if (cr1 != NULL) {
         *cr1 = huart3.Instance->CR1;
     }
+}
+
+/* 供任务上下文读取一次 USART3 (Modbus 非OTA) 错误恢复事件, 读后清除.
+ * 避免在 ISR (HAL_UART_ErrorCallback) 内 printf. */
+uint8_t Port_UART_ConsumeMbErr(uint32_t *last_error, uint32_t *recover_cnt) {
+    if (!g_mb_err_pending) return 0;
+    if (last_error  != NULL) *last_error  = g_mb_last_err;
+    if (recover_cnt != NULL) *recover_cnt = g_mb_err_recover_cnt;
+    g_mb_err_pending = 0;
+    return 1;
 }

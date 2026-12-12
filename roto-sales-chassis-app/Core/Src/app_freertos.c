@@ -150,9 +150,12 @@ void StartDefaultTask(void const * argument)
         // 轮询 Modbus 数据
         if (App_Modbus_GetFrame(modbus_rx_buf, &rx_len)) 
         {
-            printf("[DBG] Frame rx_len=%d, buf[0]=0x%02X, buf[1]=0x%02X\r\n",
-                   rx_len, modbus_rx_buf[0], modbus_rx_buf[1]);
-            if (rx_len >= 2) 
+            printf("[DBG] MB frame len=%d:", rx_len);
+            for (uint16_t i = 0; i < rx_len && i < 32; i++) {
+                printf(" %02X", modbus_rx_buf[i]);
+            }
+            printf("\r\n");
+            if (rx_len >= 2)
             {
                 // 检查是否是 OTA 升级指令
                 if (modbus_rx_buf[1] == 0x41) 
@@ -183,8 +186,17 @@ void StartDefaultTask(void const * argument)
                 }
             }
         }
-    } 
-    else 
+
+        /* 打印 USART3 (Modbus) 错误自动恢复事件 (若有). ISR 里置位, 这里读后清. */
+        {
+            uint32_t mb_err = 0, mb_rec = 0;
+            if (Port_UART_ConsumeMbErr(&mb_err, &mb_rec)) {
+                printf("[DBG] MB USART3 error recovered: err=0x%08lX recover_cnt=%lu\r\n",
+                       (unsigned long)mb_err, (unsigned long)mb_rec);
+            }
+        }
+    }
+    else
     {
         /* ================== 临时状态：YModem 模式 ================== */
         App_YModem_Process();   // 任务上下文处理 YModem 协议 (发送 ACK/NAK)
@@ -224,6 +236,15 @@ void ChassisControlTask(void const * argument)
     /* 等待系统稳定 */
     osDelay(200);
 
+#if CAN_SNIFFER_MODE
+    /* 嗅探模式: 只初始化 FDCAN 并循环打印总线上的所有帧, 不启动电机控制 */
+    App_CANopen_Init();
+    printf("[SNIFFER] chassisTask: sniffer running. Power-cycle drive / send frames.\r\n");
+    for (;;) {
+        App_Sniffer_PrintPending();
+        osDelay(20);
+    }
+#else
     /* 初始化底盘 (PID 参数等) */
     App_Chassis_Init();
 
@@ -249,6 +270,7 @@ void ChassisControlTask(void const * argument)
 
         osDelay(CHASSIS_CTRL_PERIOD_MS);
     }
+#endif /* CAN_SNIFFER_MODE */
 }
 
 /* USER CODE END Application */

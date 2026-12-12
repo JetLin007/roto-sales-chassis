@@ -4,6 +4,7 @@ modbus_ctrl.py - 通过 Modbus RTU (RS485 / USART3) 控制底盘电机
 
 依赖: pip install pyserial
 用法:
+  python modbus_ctrl.py --port COM16
   python modbus_ctrl.py --port COM16 status                      # 读全部状态
   python modbus_ctrl.py --port COM16 set --linear 0.5 --angular 0   # 直行 0.5 m/s
   python modbus_ctrl.py --port COM16 set --linear 0 --angular 1.0   # 原地左转 1.0 rad/s
@@ -21,6 +22,14 @@ modbus_ctrl.py - 通过 Modbus RTU (RS485 / USART3) 控制底盘电机
   0x0006  右电机状态字 (CiA402)        R
 
 从机地址 0x01, 波特率 115200 8N1.
+
+命令	作用	示例
+status / s	读全部状态	status
+set <线速度> [角速度]	设目标速度，角速度默认 0	set 0.5 0、set -0.3、set 0 1.0
+stop	急停	stop
+get <addr>	读单个寄存器（支持 0x 前缀）	get 0x0005
+help / h / ?	显示帮助	help
+quit / q / exit	退出	q（或 Ctrl+C / Ctrl+Z）
 """
 import argparse
 import sys

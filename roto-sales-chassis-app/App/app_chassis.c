@@ -292,6 +292,23 @@ void App_Chassis_ControlLoop(void)
     int32_t cmd_left  = (int32_t)(left_target_rpm  + corr_left);
     int32_t cmd_right = (int32_t)(right_target_rpm + corr_right);
 
+#if DAYAN_DRIVER_ENABLED
+    extern int App_Dayan_BypassPID(void);   /* 大研驱动: 1=旁路外环 PID (cmd 直给 target) */
+    /* 大研: 旁路底盘外环 PID, cmd 直接 = target_rpm, 与厂家上位机开环行为一致.
+     * chassis 的外环 PID (kp=1/ki=0.5) 是为 Kinco 调校的, 套在大研自带的内部速度环外会
+     * 冲突振荡 (实测 tgt=286 时 cmd 饱和 -714, act 在 1500~3300 乱摆). 默认旁路即稳定.
+     * 此块仅大研构建编译, Kinco 构建完全移除, 不影响其原有 PID 行为. */
+    if (App_Dayan_BypassPID()) {
+        cmd_left  = left_target_rpm;
+        cmd_right = right_target_rpm;
+        PID_Reset(&pid_left);    /* 旁路时清积分, 防止重新投入时积分饱和冲击 */
+        PID_Reset(&pid_right);
+    }
+    /* 目标=0 (死区锁定后) 时强制下发 0, 保证停止指令一定生效 (旁路/非旁路都生效). */
+    if (left_target_rpm  == 0) { cmd_left  = 0; PID_Reset(&pid_left);  }
+    if (right_target_rpm == 0) { cmd_right = 0; PID_Reset(&pid_right); }
+#endif
+
     /* 5. 下发给伺服驱动器 */
 #if CANOPEN_SINGLE_NODE_TEST != 2
     App_Servo_SetVelocity(CANOPEN_NODE_LEFT,  cmd_left);

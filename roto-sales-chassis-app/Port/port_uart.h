@@ -31,4 +31,8 @@ void Port_UART_Reset(void);
 /* 获取 PB10(TX) 电平和 USART3 CR1，用于判断 485 方向电路状态 */
 void Port_UART_GetTxDiagnostics(uint8_t *pb10_level, uint32_t *cr1);
 
+/* 读取并清除一次 USART3 (Modbus 非OTA模式) 的错误恢复事件.
+ * 返回 1 表示有未读事件 (任务上下文调用, 避免在 ISR 里 printf). */
+uint8_t Port_UART_ConsumeMbErr(uint32_t *last_error, uint32_t *recover_cnt);
+
 #endif /* __PORT_UART_H__ */

@@ -15,9 +15,6 @@
 /* 接收缓存 */
 #define MODBUS_RX_BUF_SIZE 1024
 
-/* 初始化并启动接收 */
-void App_Modbus_Init(void);
-
 /* 获取接收完成标志和长度 (供任务调用) */
 uint8_t App_Modbus_GetFrame(uint8_t *buf, uint16_t *len);
 

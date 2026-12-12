@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#if DAYAN_DRIVER_ENABLED
+/* 大研驱动运行时调试接口 (仅大研固件存在这些符号, Kinco 构建整体编译掉) */
+extern void App_Dayan_ToggleSign(int which);   /* 0=反馈取反, 1=命令取反 */
+extern void App_Dayan_ToggleBypassPID(void);   /* 切换外环 PID 旁路 */
+extern void App_Dayan_PrintDiag(void);
+#endif
+
 /* ======================== 配置 ======================== */
 #define UART_CMD_LINE_MAX       64      /* 单行最大长度 */
 #define UART_CMD_MAX_LINEAR     1.0f    /* 线速度限幅 (m/s)  */
@@ -135,6 +142,12 @@ static void print_help(void)
     printf("                          e.g. v 0.5 0 / v 0 1.0 / v -0.3 0\r\n");
     printf("  s                      emergency stop\r\n");
     printf("  d                      print chassis status\r\n");
+#if DAYAN_DRIVER_ENABLED
+    printf("  p                      toggle outer-PID BYPASS (大研: cmd直给target, 默认ON)\r\n");
+    printf("  f                      toggle FEEDBACK sign (大研: 排查反馈符号)\r\n");
+    printf("  c                      toggle COMMAND sign  (大研: 排查命令符号)\r\n");
+    printf("  g                      print CAN diag (cmd/act/heartbeat bytes)\r\n");
+#endif
     printf("  h / ?                  show this help\r\n");
     printf("-----------------------\r\n");
 }
@@ -199,6 +212,20 @@ void App_UartCmd_Process(void)
     case '?':
         print_help();
         break;
+#if DAYAN_DRIVER_ENABLED
+    case 'P':
+        App_Dayan_ToggleBypassPID();   /* 旁路外环 PID */
+        break;
+    case 'F':
+        App_Dayan_ToggleSign(0);   /* 反馈取反 */
+        break;
+    case 'C':
+        App_Dayan_ToggleSign(1);   /* 命令取反 */
+        break;
+    case 'G':
+        App_Dayan_PrintDiag();
+        break;
+#endif
     default:
         printf("[CMD] unknown cmd '%c'. Send 'h' for help.\r\n", line[0]);
         break;

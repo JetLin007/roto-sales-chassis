@@ -34,6 +34,20 @@ typedef struct {
 
 static servo_state_t servo_states[16]; /* node_id 1..15 */
 
+#if CAN_SNIFFER_MODE
+/* 嗅探模式: 中断→任务的帧缓冲 (环形) */
+#define SNIFFER_BUF_SIZE 64
+typedef struct {
+    uint32_t id;
+    uint8_t  ide;   /* 0=标准帧, 1=扩展帧 */
+    uint8_t  len;
+    uint8_t  data[8];
+} sniff_frame_t;
+static volatile sniff_frame_t sniff_buf[SNIFFER_BUF_SIZE];
+static volatile uint32_t sniff_head = 0; /* ISR 写 */
+static volatile uint32_t sniff_tail = 0; /* 任务读 */
+#endif
+
 /* ======================== FDCAN 重配置 ======================== */
 /* FDCAN 内核时钟 = PCLK1 = 170MHz (HSE=8M, PLL=170M, APB1=1) */
 static void FDCAN_Reconfigure(void)
@@ -80,8 +94,13 @@ static void FDCAN_Reconfigure(void)
     sFilterConfig.FilterIndex  = 0;
     sFilterConfig.FilterType   = FDCAN_FILTER_RANGE;
     sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+#if CAN_SNIFFER_MODE
+    sFilterConfig.FilterID1    = 0x000;  /* 嗅探: 放行全部标准帧 */
+    sFilterConfig.FilterID2    = 0x7FF;
+#else
     sFilterConfig.FilterID1    = 0x180;
     sFilterConfig.FilterID2    = 0x7FF;
+#endif
     if (HAL_FDCAN_ConfigFilter(&hfdcan1, &sFilterConfig) != HAL_OK) {
         printf("[CAN] Filter config FAILED\r\n");
     }
@@ -218,6 +237,17 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         /* DataLength 是 DLC 值 0~15, 转换为字节数 */
         static const uint8_t dlc_to_bytes[] = {0,1,2,3,4,5,6,7,8,12,16,20,24,32,48,64};
         uint8_t len = (rxHeader.DataLength <= 15) ? dlc_to_bytes[rxHeader.DataLength] : 8;
+
+#if CAN_SNIFFER_MODE
+        /* 嗅探模式: 缓存所有收到的帧, 由任务打印; 不做任何协议解析 */
+        sniff_buf[sniff_head].id  = rxHeader.Identifier;
+        sniff_buf[sniff_head].ide = (rxHeader.IdType == FDCAN_EXTENDED_ID) ? 1 : 0;
+        sniff_buf[sniff_head].len = len;
+        for (uint8_t i = 0; i < len && i < 8; i++)
+            sniff_buf[sniff_head].data[i] = rxData[i];
+        sniff_head = (sniff_head + 1) % SNIFFER_BUF_SIZE;
+        continue;
+#endif
 
         /* ---- SDO 响应 (0x580 + node) ---- */
         if (id >= 0x580 && id <= 0x58F) {
@@ -407,8 +437,13 @@ void App_CANopen_Init(void)
         sFilterConfig.FilterIndex  = 0;
         sFilterConfig.FilterType   = FDCAN_FILTER_RANGE;
         sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+#if CAN_SNIFFER_MODE
+        sFilterConfig.FilterID1    = 0x000;  /* 嗅探: 放行全部标准帧 */
+        sFilterConfig.FilterID2    = 0x7FF;
+#else
         sFilterConfig.FilterID1    = 0x180;
         sFilterConfig.FilterID2    = 0x7FF;
+#endif
         HAL_FDCAN_ConfigFilter(&hfdcan1, &sFilterConfig);
         HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT,
                                      FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
@@ -568,9 +603,34 @@ static int TPDO1_Reconfigure(uint8_t node_id)
 }
 
 /* ======================== 启动/停止 ======================== */
+#if CAN_SNIFFER_MODE
+/* 打印嗅探缓冲中所有待处理帧 (在任务上下文调用, 避免在 ISR 里 printf) */
+void App_Sniffer_PrintPending(void)
+{
+    char line[110];
+    while (sniff_tail != sniff_head) {
+        sniff_frame_t f = sniff_buf[sniff_tail];
+        sniff_tail = (sniff_tail + 1) % SNIFFER_BUF_SIZE;
+        int n = snprintf(line, sizeof(line), "[SNIFFER] %s id=0x%0*lX dlc=%u data=",
+                         f.ide ? "EXT" : "STD", f.ide ? 8 : 3,
+                         (unsigned long)f.id, f.len);
+        for (uint8_t i = 0; i < f.len && i < 8 && n < (int)sizeof(line) - 4; i++)
+            n += snprintf(line + n, sizeof(line) - n, "%02X ", f.data[i]);
+        snprintf(line + n, sizeof(line) - n, "\r\n");
+        printf("%s", line);
+    }
+}
+#endif
+
+/* ======================== 启动/停止 ======================== */
 int App_CANopen_Start(void)
 {
     if (!can_ready) App_CANopen_Init();
+
+#if CAN_SNIFFER_MODE
+    printf("[SNIFFER] mode ON: receiving all CAN frames, motor control DISABLED.\r\n");
+    return 0;
+#endif
 
     /* 诊断: 打印初始错误计数器 */
     CAN_DumpErrorCounters("init");

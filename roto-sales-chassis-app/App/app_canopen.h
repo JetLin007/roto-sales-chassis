@@ -31,6 +31,17 @@
 #define CANOPEN_SINGLE_NODE_TEST  0
 #endif
 
+/* CAN 总线嗅探模式 (调试新电机协议用, 例如大研 IDS850):
+ *   1 = 只接收并打印所有 CAN 帧 (ID + 数据), 不跑 SDO/NMT/电机控制
+ *   0 = 正常 CANopen 运行
+ * 烧录嗅探固件后, 给目标电机上电/发指令, 从 USART1 抓帧即可. */
+#ifndef CAN_SNIFFER_MODE
+#define CAN_SNIFFER_MODE 0
+#endif
+#if CAN_SNIFFER_MODE
+void App_Sniffer_PrintPending(void);
+#endif
+
 /* ======================== 电机参数 ======================== */
 /* 编码器分辨率 (单圈脉冲数 x4, 典型 2500 线编码器 = 10000) */
 #ifndef CANOPEN_ENCODER_RESOLUTION

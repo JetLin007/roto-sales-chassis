@@ -53,6 +53,7 @@ add_compile_definitions(
     STM32G474xx
     PLATFORM_STM32G474
     TARGET_APP 
+    DAYAN_DRIVER_ENABLED=1   # 【大研固件】启用大研驱动 (电机联调验证通过后请恢复删除此行)
 )
 
 # 6. 头文件搜索路径 (包含新加的 App/Port/Common)
@@ -103,6 +104,9 @@ set(FILES_TO_EXCLUDE
     "${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/FreeRTOS/Source/portable/MemMang/heap_2.c"
     "${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/FreeRTOS/Source/portable/MemMang/heap_3.c"
     "${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/FreeRTOS/Source/portable/MemMang/heap_5.c"
+
+    # 【大研固件】拉黑 Kinco CANopen, 改用 app_dayan_can.c (电机联调验证通过后请恢复删除此行)
+    "${CMAKE_SOURCE_DIR}/App/app_canopen.c"
 )
 
 # 3. 执行过滤
